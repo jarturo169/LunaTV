@@ -1,0 +1,58 @@
+
+name: LunaTV Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Comprobar herramientas
+        run: |
+          xcodebuild -version
+          xcrun --sdk appletvos --show-sdk-version
+          cmake --version
+
+      - name: Adaptar CMake a tvOS
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("CMakeLists.txt")
+          s = p.read_text()
+          old = 'elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")'
+          new = 'elseif(CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS)$")'
+          assert old in s, "Revisar CMakeLists.txt"
+          p.write_text(s.replace(old, new, 1))
+          PY
+
+      - name: Configurar LunaTV
+        run: |
+          cmake -S . -B build-tvos \
+            -G Xcode \
+            -DCMAKE_SYSTEM_NAME=tvOS \
+            -DCMAKE_OSX_SYSROOT=appletvos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DLUNACORE_BUILD_IPADOS_APP=OFF \
+            -DLUNACORE_BUILD_MACOS_PLAYER=OFF \
+            -DLUNACORE_BUILD_STREAM=OFF \
+            -DLUNACORE_BUILD_CLI=OFF \
+            -DBUILD_TESTING=OFF
+
+      - name: Compilar nucleo LunaTV
+        run: |
+          cmake --build build-tvos \
+            --config Release \
+            --target lunaone_core

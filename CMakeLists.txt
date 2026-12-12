@@ -434,3 +434,38 @@ endif()
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+# LunaTV - Native Apple TV application
+if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+    enable_language(OBJCXX)
+
+    find_library(LUNATV_UIKIT UIKit REQUIRED)
+    find_library(LUNATV_FOUNDATION Foundation REQUIRED)
+
+    add_executable(LunaTV MACOSX_BUNDLE
+        app/tvos/main.mm
+    )
+
+    target_compile_options(LunaTV PRIVATE -fobjc-arc)
+
+    target_link_libraries(LunaTV PRIVATE
+        LunaONE::Core
+        ${LUNATV_UIKIT}
+        ${LUNATV_FOUNDATION}
+    )
+
+    set_target_properties(LunaTV PROPERTIES
+        OUTPUT_NAME "LunaTV"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.jarturo169.lunatv"
+        MACOSX_BUNDLE_BUNDLE_NAME "LunaTV"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
+        MACOSX_BUNDLE_BUNDLE_VERSION "1"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.jarturo169.lunatv"
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "3"
+        XCODE_ATTRIBUTE_TVOS_DEPLOYMENT_TARGET "17.0"
+        XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
+        XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
+        XCODE_ATTRIBUTE_INFOPLIST_KEY_LSRequiresIPhoneOS "YES"
+        XCODE_GENERATE_SCHEME ON
+    )
+endif()

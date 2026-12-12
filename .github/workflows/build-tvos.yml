@@ -34,8 +34,10 @@ jobs:
           s = p.read_text()
           old = 'elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")'
           new = 'elseif(CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS)$")'
-          assert old in s, "Revisar CMakeLists.txt"
-          p.write_text(s.replace(old, new, 1))
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+          elif new not in s:
+              raise RuntimeError("Revisar CMakeLists.txt")
           PY
 
       - name: Configurar LunaTV
@@ -53,8 +55,26 @@ jobs:
             -DLUNACORE_BUILD_CLI=OFF \
             -DBUILD_TESTING=OFF
 
-      - name: Compilar nucleo LunaTV
+      - name: Compilar aplicacion LunaTV
         run: |
           cmake --build build-tvos \
             --config Release \
-            --target lunaone_core
+            --target LunaTV
+
+      - name: Generar archivo IPA
+        run: |
+          APP="build-tvos/Release-appletvos/LunaTV.app"
+          test -d "$APP"
+          plutil -lint "$APP/Info.plist"
+          mkdir -p dist/Payload
+          ditto "$APP" dist/Payload/LunaTV.app
+          cd dist
+          zip -r LunaTV.ipa Payload
+          ls -lh LunaTV.ipa
+
+      - name: Publicar archivo IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaTV-v0.1
+          path: dist/LunaTV.ipa
+          if-no-files-found: error

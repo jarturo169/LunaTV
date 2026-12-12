@@ -26,6 +26,17 @@ jobs:
           xcrun --sdk appletvos --show-sdk-version
           cmake --version
 
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generar iconos LunaTV
+        run: |
+          python -m pip install Pillow==11.3.0
+          python scripts/generate_tvos_icon.py
+          find app/tvos/Assets.xcassets -type f
+
       - name: Adaptar CMake a tvOS
         run: |
           python3 - <<'PY'
@@ -66,6 +77,7 @@ jobs:
           APP="build-tvos/Release-appletvos/LunaTV.app"
           test -d "$APP"
           plutil -lint "$APP/Info.plist"
+          ls -la "$APP"
           mkdir -p dist/Payload
           ditto "$APP" dist/Payload/LunaTV.app
           cd dist
@@ -75,6 +87,6 @@ jobs:
       - name: Publicar archivo IPA
         uses: actions/upload-artifact@v4
         with:
-          name: LunaTV-v0.1
+          name: LunaTV-v0.2
           path: dist/LunaTV.ipa
           if-no-files-found: error

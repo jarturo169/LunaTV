@@ -436,7 +436,10 @@ if(BUILD_TESTING)
 endif()
 
 # LunaTV - Native Apple TV application
+
+# LunaTV - Native Apple TV application
 if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+
     enable_language(OBJCXX)
 
     find_library(LUNATV_UIKIT UIKit REQUIRED)
@@ -444,6 +447,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
 
     add_executable(LunaTV MACOSX_BUNDLE
         app/tvos/main.mm
+        app/tvos/Assets.xcassets
+    )
+
+    set_source_files_properties(
+        app/tvos/Assets.xcassets
+        PROPERTIES MACOSX_PACKAGE_LOCATION Resources
     )
 
     target_compile_options(LunaTV PRIVATE -fobjc-arc)
@@ -458,14 +467,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
         OUTPUT_NAME "LunaTV"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.jarturo169.lunatv"
         MACOSX_BUNDLE_BUNDLE_NAME "LunaTV"
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
-        MACOSX_BUNDLE_BUNDLE_VERSION "1"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "0.2.0"
+        MACOSX_BUNDLE_BUNDLE_VERSION "2"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.jarturo169.lunatv"
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "3"
         XCODE_ATTRIBUTE_TVOS_DEPLOYMENT_TARGET "17.0"
         XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
         XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
         XCODE_ATTRIBUTE_INFOPLIST_KEY_LSRequiresIPhoneOS "YES"
+        XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
         XCODE_GENERATE_SCHEME ON
     )
+
 endif()

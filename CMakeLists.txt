@@ -444,6 +444,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
 
     find_library(LUNATV_UIKIT UIKit REQUIRED)
     find_library(LUNATV_FOUNDATION Foundation REQUIRED)
+    find_library(LUNATV_QUARTZCORE QuartzCore REQUIRED)
 
     add_executable(LunaTV MACOSX_BUNDLE
         app/tvos/main.mm
@@ -456,11 +457,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
     )
 
     target_compile_options(LunaTV PRIVATE -fobjc-arc)
-
+    
     target_link_libraries(LunaTV PRIVATE
         LunaONE::Core
         ${LUNATV_UIKIT}
         ${LUNATV_FOUNDATION}
+        ${LUNATV_QUARTZCORE}
     )
 
     set_target_properties(LunaTV PROPERTIES

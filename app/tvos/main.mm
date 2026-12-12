@@ -1,19 +1,94 @@
 
 #import <UIKit/UIKit.h>
+
 #include "luna/amazon_auth.hpp"
+#include "ui/device_qr.hpp"
+
+#include <atomic>
+#include <memory>
+#include <exception>
+
+using namespace lunanx::luna;
+
+// Convertir texto C++ a NSString
+
+static NSString *Text(const std::string &value) {
+    return [NSString stringWithUTF8String:
+        value.c_str()] ?: @"";
+}
+
+// Generar imagen QR
+
+static UIImage *CreateQR(const std::string &url) {
+
+    const auto qr = lunanx::ui::MakeDeviceQr(url);
+
+    if (qr.size <= 0 ||
+        qr.dark.size() !=
+            static_cast<size_t>(qr.size * qr.size)) {
+        return nil;
+    }
+
+    const CGFloat module = 8;
+    const CGFloat side = qr.size * module;
+
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+
+    format.scale = 1;
+    format.opaque = YES;
+
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc]
+            initWithSize:CGSizeMake(side, side)
+                  format:format];
+
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *context) {
+
+        [UIColor.whiteColor setFill];
+        UIRectFill(CGRectMake(0, 0, side, side));
+
+        [UIColor.blackColor setFill];
+
+        for (int y = 0; y < qr.size; y++) {
+            for (int x = 0; x < qr.size; x++) {
+
+                if (qr.dark[y * qr.size + x]) {
+                    UIRectFill(CGRectMake(
+                        x * module,
+                        y * module,
+                        module,
+                        module));
+                }
+            }
+        }
+    }];
+}
 
 @interface LunaTVController : UIViewController
 
 @property(nonatomic, strong) UIButton *loginButton;
+@property(nonatomic, strong) UILabel *headline;
+@property(nonatomic, strong) UILabel *statusLabel;
+@property(nonatomic, strong) UILabel *codeLabel;
+@property(nonatomic, strong) UILabel *urlLabel;
+@property(nonatomic, strong) UIImageView *qrView;
+@property(nonatomic, strong) UIImageView *logo;
 
 @end
 
-@implementation LunaTVController
+@implementation LunaTVController {
+    std::shared_ptr<std::atomic_bool> _cancelled;
+    DeviceRegistration _registration;
+    BOOL _signingIn;
+    BOOL _signedIn;
+}
 
-- (UILabel *)createLabel:(NSString *)text
-                    size:(CGFloat)size
-                    bold:(BOOL)bold
-                   color:(UIColor *)color {
+- (UILabel *)label:(NSString *)text
+              size:(CGFloat)size
+              bold:(BOOL)bold
+             color:(UIColor *)color {
 
     UILabel *label = [[UILabel alloc] init];
 
@@ -27,6 +102,18 @@
         : [UIFont systemFontOfSize:size];
 
     return label;
+}
+
+- (void)setButtonTitle:(NSString *)title {
+
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration filledButtonConfiguration];
+
+    config.title = title;
+    config.cornerStyle =
+        UIButtonConfigurationCornerStyleLarge;
+
+    self.loginButton.configuration = config;
 }
 
 - (void)viewDidLoad {
@@ -47,110 +134,139 @@
                          blue:1.0
                         alpha:1.0];
 
-    // Logo de LunaTV
+    // Logo
 
     UIImageSymbolConfiguration *symbolConfig =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:110
+            configurationWithPointSize:90
             weight:UIImageSymbolWeightMedium];
 
-    UIImageView *logo = [[UIImageView alloc]
+    self.logo = [[UIImageView alloc]
         initWithImage:[UIImage
             systemImageNamed:@"moon.fill"
             withConfiguration:symbolConfig]];
 
-    logo.tintColor = purple;
-    logo.contentMode = UIViewContentModeScaleAspectFit;
+    self.logo.tintColor = purple;
+    self.logo.contentMode =
+        UIViewContentModeScaleAspectFit;
 
-    // Titulo principal
+    // Titulo
 
     UILabel *title =
-        [self createLabel:@"LunaTV"
-                     size:100
-                     bold:YES
-                    color:UIColor.whiteColor];
+        [self label:@"LunaTV"
+               size:76
+               bold:YES
+              color:UIColor.whiteColor];
 
-    UILabel *headline =
-        [self createLabel:
-            @"Tu próxima partida empieza aquí"
-                     size:48
-                     bold:YES
-                    color:UIColor.whiteColor];
+    self.headline =
+        [self label:@"Tu próxima partida empieza aquí"
+               size:42
+               bold:YES
+              color:UIColor.whiteColor];
 
-    UILabel *subtitle =
-        [self createLabel:
-            @"Disfruta de Amazon Luna en tu Apple TV"
-                     size:32
-                     bold:NO
-                    color:UIColor.lightGrayColor];
+    self.statusLabel =
+        [self label:@"Disfruta de Amazon Luna en tu Apple TV"
+               size:30
+               bold:NO
+              color:UIColor.lightGrayColor];
 
-    // Boton de inicio de sesion
+    // Codigo QR
+
+    self.qrView = [[UIImageView alloc] init];
+    self.qrView.contentMode =
+        UIViewContentModeScaleAspectFit;
+
+    self.qrView.layer.magnificationFilter =
+        kCAFilterNearest;
+
+    self.qrView.hidden = YES;
+
+    // Codigo de Amazon
+
+    self.codeLabel =
+        [self label:@""
+               size:54
+               bold:YES
+              color:UIColor.whiteColor];
+
+    self.codeLabel.hidden = YES;
+
+    self.urlLabel =
+        [self label:@""
+               size:27
+               bold:NO
+              color:purple];
+
+    self.urlLabel.hidden = YES;
+
+    // Boton principal
 
     self.loginButton =
         [UIButton buttonWithType:UIButtonTypeSystem];
 
-    UIButtonConfiguration *config =
-        [UIButtonConfiguration filledButtonConfiguration];
-
-    config.title = @"Iniciar sesión con Amazon";
-    config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-    self.loginButton.configuration = config;
+    [self setButtonTitle:@"Iniciar sesión con Amazon"];
 
     [self.loginButton
         addTarget:self
            action:@selector(loginPressed)
  forControlEvents:UIControlEventPrimaryActionTriggered];
 
-    // Region de Amazon Luna
+    // Region
 
-    const auto &market =
-        lunanx::luna::FindAmazonMarket("es");
-
-    NSString *region =
-        [NSString stringWithUTF8String:
-            market.native_name.c_str()];
+    const auto &market = FindAmazonMarket("es");
 
     UILabel *country =
-        [self createLabel:
+        [self label:
             [NSString stringWithFormat:
-                @"Región: %@", region]
-                     size:28
-                     bold:NO
-                    color:purple];
+                @"Región: %@", Text(market.native_name)]
+               size:26
+               bold:NO
+              color:purple];
 
     // Organizacion de la pantalla
 
     UIStackView *stack = [[UIStackView alloc]
         initWithArrangedSubviews:@[
-            logo,
+            self.logo,
             title,
-            headline,
-            subtitle,
+            self.headline,
+            self.statusLabel,
+            self.qrView,
+            self.codeLabel,
+            self.urlLabel,
             self.loginButton,
             country
         ]];
 
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 26;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.spacing = 18;
 
-    [stack setCustomSpacing:50 afterView:subtitle];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
 
     [self.view addSubview:stack];
 
-    // Pie de pantalla
-
     UILabel *footer =
-        [self createLabel:
-            @"LunaTV v0.2 · Cliente no oficial"
-                     size:24
-                     bold:NO
-                    color:UIColor.lightGrayColor];
+        [self label:@"LunaTV v0.2 · Cliente no oficial"
+               size:24
+               bold:NO
+              color:UIColor.lightGrayColor];
 
     footer.translatesAutoresizingMaskIntoConstraints = NO;
 
     [self.view addSubview:footer];
+
+    NSLayoutConstraint *logoHeight =
+        [self.logo.heightAnchor
+            constraintEqualToConstant:100];
+
+    logoHeight.priority = 999;
+
+    NSLayoutConstraint *qrHeight =
+        [self.qrView.heightAnchor
+            constraintEqualToConstant:280];
+
+    qrHeight.priority = 999;
 
     [NSLayoutConstraint activateConstraints:@[
 
@@ -163,15 +279,17 @@
                 self.view.centerYAnchor],
 
         [stack.widthAnchor
-            constraintLessThanOrEqualToAnchor:
-                self.view.safeAreaLayoutGuide.widthAnchor
-            constant:-100],
+            constraintLessThanOrEqualToConstant:1500],
 
-        [logo.heightAnchor
-            constraintEqualToConstant:120],
+        [self.logo.widthAnchor
+            constraintEqualToConstant:100],
 
-        [logo.widthAnchor
-            constraintEqualToConstant:120],
+        logoHeight,
+
+        [self.qrView.widthAnchor
+            constraintEqualToConstant:280],
+
+        qrHeight,
 
         [self.loginButton.widthAnchor
             constraintEqualToConstant:650],
@@ -186,11 +304,11 @@
         [footer.bottomAnchor
             constraintEqualToAnchor:
                 self.view.safeAreaLayoutGuide.bottomAnchor
-            constant:-20]
+            constant:-10]
     ]];
 }
 
-// Seleccionar automaticamente el boton con el mando
+// Enfoque automatico con el mando
 
 - (NSArray<id<UIFocusEnvironment>> *)
     preferredFocusEnvironments {
@@ -202,25 +320,193 @@
     return [super preferredFocusEnvironments];
 }
 
-// Prueba del boton de inicio de sesion
+// Ocultar los datos temporales del QR
+
+- (void)hideChallenge {
+
+    self.qrView.hidden = YES;
+    self.qrView.image = nil;
+
+    self.codeLabel.hidden = YES;
+    self.codeLabel.text = @"";
+
+    self.urlLabel.hidden = YES;
+    self.urlLabel.text = @"";
+
+    self.logo.hidden = NO;
+}
+
+// Inicio de sesion real
 
 - (void)loginPressed {
 
-    UIAlertController *alert =
-        [UIAlertController
-            alertControllerWithTitle:@"Amazon Luna"
-            message:@"El botón funciona. El inicio de sesión mediante QR se incorporará en la siguiente actualización."
-            preferredStyle:UIAlertControllerStyleAlert];
+    if (_signedIn) {
+        return;
+    }
 
-    [alert addAction:
-        [UIAlertAction
-            actionWithTitle:@"Aceptar"
-            style:UIAlertActionStyleDefault
-            handler:nil]];
+    if (_signingIn) {
 
-    [self presentViewController:alert
-                      animated:YES
-                    completion:nil];
+        if (_cancelled) {
+            _cancelled->store(true);
+        }
+
+        self.statusLabel.text =
+            @"Cancelando inicio de sesión...";
+
+        self.loginButton.enabled = NO;
+        return;
+    }
+
+    _signingIn = YES;
+
+    _cancelled =
+        std::make_shared<std::atomic_bool>(false);
+
+    auto cancelled = _cancelled;
+
+    self.headline.text =
+        @"Conectando con Amazon";
+
+    self.statusLabel.text =
+        @"Solicitando código de vinculación...";
+
+    [self setButtonTitle:@"Cancelar"];
+
+    // Ejecutar la conexion fuera del hilo de interfaz
+
+    dispatch_async(
+        dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+
+        try {
+
+            auto result = AmazonAuth::SignInWithCode(
+
+                "es",
+
+                [self, cancelled](
+                    const DeviceCodeChallenge &challenge) {
+
+                    NSString *code =
+                        Text(challenge.user_code);
+
+                    NSString *url =
+                        Text(challenge.verification_url);
+
+                    const std::string address =
+                        challenge.verification_url;
+
+                    dispatch_async(
+                        dispatch_get_main_queue(), ^{
+
+                        if (cancelled->load()) {
+                            return;
+                        }
+
+                        self.logo.hidden = YES;
+
+                        self.headline.text =
+                            @"Vincula tu cuenta de Amazon";
+
+                        self.statusLabel.text =
+                            @"Escanea el QR con tu móvil "
+                             "e introduce el código";
+
+                        self.codeLabel.text = code;
+                        self.codeLabel.hidden = NO;
+
+                        self.urlLabel.text = url;
+                        self.urlLabel.hidden = NO;
+
+                        self.qrView.image =
+                            CreateQR(address);
+
+                        self.qrView.hidden =
+                            self.qrView.image == nil;
+                    });
+                },
+
+                [cancelled]() {
+                    return cancelled->load();
+                }
+            );
+
+            auto registration =
+                std::make_shared<DeviceRegistration>(
+                    std::move(result));
+
+            dispatch_async(
+                dispatch_get_main_queue(), ^{
+
+                self->_signingIn = NO;
+
+                [self hideChallenge];
+
+                if (cancelled->load()) {
+
+                    self.headline.text =
+                        @"Inicio de sesión cancelado";
+
+                    self.statusLabel.text =
+                        @"Puedes volver a intentarlo.";
+
+                    self.loginButton.enabled = YES;
+
+                    [self setButtonTitle:
+                        @"Iniciar sesión con Amazon"];
+
+                    return;
+                }
+
+                // Conservar la sesion en memoria
+
+                self->_registration = *registration;
+                self->_signedIn = YES;
+
+                NSString *name =
+                    Text(registration->customer_name);
+
+                self.headline.text =
+                    name.length > 0
+                    ? [NSString stringWithFormat:
+                        @"¡Bienvenido, %@!", name]
+                    : @"¡Bienvenido a LunaTV!";
+
+                self.statusLabel.text =
+                    @"Cuenta de Amazon vinculada correctamente";
+
+                self.statusLabel.textColor =
+                    UIColor.systemGreenColor;
+
+                [self setButtonTitle:@"Sesión iniciada"];
+
+                self.loginButton.enabled = NO;
+            });
+
+        } catch (const std::exception &) {
+
+            dispatch_async(
+                dispatch_get_main_queue(), ^{
+
+                self->_signingIn = NO;
+
+                [self hideChallenge];
+
+                self.headline.text =
+                    cancelled->load()
+                    ? @"Inicio de sesión cancelado"
+                    : @"No se ha podido iniciar sesión";
+
+                self.statusLabel.text =
+                    @"Comprueba la conexión o vuelve a intentarlo.";
+
+                self.loginButton.enabled = YES;
+
+                [self setButtonTitle:
+                    @"Iniciar sesión con Amazon"];
+            });
+        }
+    });
 }
 
 @end

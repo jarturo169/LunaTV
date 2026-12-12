@@ -7,6 +7,9 @@
 #include <atomic>
 #include <memory>
 #include <exception>
+#include <cstdlib>
+#include <stdexcept>
+#include "core/app_paths.hpp"
 
 using namespace lunanx::luna;
 
@@ -370,6 +373,9 @@ static UIImage *CreateQR(const std::string &url) {
     self.statusLabel.text =
         @"Solicitando código de vinculación...";
 
+    self.statusLabel.textColor =
+        UIColor.lightGrayColor;
+
     [self setButtonTitle:@"Cancelar"];
 
     // Ejecutar la conexion fuera del hilo de interfaz
@@ -378,10 +384,45 @@ static UIImage *CreateQR(const std::string &url) {
         dispatch_get_global_queue(
             QOS_CLASS_USER_INITIATED, 0), ^{
 
+
         try {
 
-            auto result = AmazonAuth::SignInWithCode(
+            // Configurar almacenamiento compatible con tvOS
 
+            NSURL *cache = [
+                NSFileManager.defaultManager
+                URLsForDirectory:NSCachesDirectory
+                inDomains:NSUserDomainMask
+            ].firstObject;
+
+            if (!cache) {
+                throw std::runtime_error(
+                    "No se encuentra la carpeta Cache de tvOS"
+                );
+            }
+
+            NSURL *dataPath = [
+                cache URLByAppendingPathComponent:@"LunaTV"
+                isDirectory:YES
+            ];
+
+            if (!dataPath.fileSystemRepresentation ||
+                setenv("LUNAONE_DATA_DIR",
+                       dataPath.fileSystemRepresentation,
+                       1) != 0) {
+
+                throw std::runtime_error(
+                    "No se pudo configurar el almacenamiento tvOS"
+                );
+            }
+
+            // Crear la carpeta con los permisos necesarios
+
+            lunanx::PrepareAppStorage();
+
+            // Iniciar autenticacion con Amazon
+
+            auto result = AmazonAuth::SignInWithCode(
                 "es",
 
                 [self, cancelled](
@@ -483,7 +524,15 @@ static UIImage *CreateQR(const std::string &url) {
                 self.loginButton.enabled = NO;
             });
 
-        } catch (const std::exception &) {
+
+        } catch (const std::exception &error) {
+
+            NSString *errorDetail =
+                [NSString stringWithUTF8String:error.what()];
+
+            if (errorDetail.length == 0) {
+                errorDetail = @"Error desconocido";
+            }
 
             dispatch_async(
                 dispatch_get_main_queue(), ^{
@@ -492,13 +541,28 @@ static UIImage *CreateQR(const std::string &url) {
 
                 [self hideChallenge];
 
-                self.headline.text =
-                    cancelled->load()
-                    ? @"Inicio de sesión cancelado"
-                    : @"No se ha podido iniciar sesión";
+                if (cancelled->load()) {
 
-                self.statusLabel.text =
-                    @"Comprueba la conexión o vuelve a intentarlo.";
+                    self.headline.text =
+                        @"Inicio de sesión cancelado";
+
+                    self.statusLabel.text =
+                        @"Puedes volver a intentarlo.";
+
+                    self.statusLabel.textColor =
+                        UIColor.lightGrayColor;
+
+                } else {
+
+                    self.headline.text =
+                        @"Error de autenticación";
+
+                    self.statusLabel.text =
+                        errorDetail;
+
+                    self.statusLabel.textColor =
+                        UIColor.systemRedColor;
+                }
 
                 self.loginButton.enabled = YES;
 

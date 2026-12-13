@@ -1,10 +1,19 @@
 
 #import <UIKit/UIKit.h>
 #import <Security/Security.h>
+#import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include "luna/amazon_auth.hpp"
 #include "luna/luna_client.hpp"
 #include "ui/device_qr.hpp"
+#include "webrtc/luna_stream_session.hpp"
+#include "video_decoder.hpp"
+#include "metal_video_renderer.hpp"
+#include "audio_output.hpp"
+#include <utility>
+#include <string>
+#include <span>
 
 #include <algorithm>
 #include <cmath>
@@ -160,6 +169,239 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
     label.numberOfLines = 0;
     return label;
 }
+
+// Reproductor nativo de tvOS. El cliente vive tanto como la sesión.
+namespace {
+struct TVPlayback {
+    std::shared_ptr<LunaClient> client;
+    lunaone::apple::VideoDecoder video;
+    lunaone::apple::AudioOutput audio;
+    lunanx::LunaStreamSession stream;
+
+    TVPlayback(std::shared_ptr<LunaClient> c, const Game &game)
+        : client(std::move(c)), video(), audio(),
+          stream(*client, game, {
+              [this](std::span<const std::uint8_t> bytes, std::uint32_t timestamp) {
+                  return video.Submit(bytes, timestamp);
+              },
+              [this](std::span<const std::uint8_t> bytes, std::uint16_t sequence) {
+                  audio.Submit(bytes, sequence);
+              },
+              {}
+          }) {}
+};
+
+// No mostrar respuestas HTTP completas, que podrían contener credenciales.
+static NSString *TVStreamError(const std::string &error) {
+    if (error.empty()) return @"La transmisión ha finalizado.";
+    if (error.find("parental PIN") != std::string::npos)
+        return @"Amazon requiere el PIN parental. No se puede iniciar este juego desde LunaTV.";
+    if (error.find("permission to launch") != std::string::npos)
+        return @"Amazon no ha autorizado el inicio del juego. Comprueba su disponibilidad en tu cuenta.";
+    if (error.find("WebRTC") != std::string::npos)
+        return @"No se pudo establecer la conexión WebRTC.";
+    if (error.find("audio") != std::string::npos)
+        return @"No se pudo iniciar o mantener la salida de audio.";
+    return @"No se pudo mantener la partida con Amazon Luna. Vuelve al catálogo y reintenta.";
+}
+}
+
+@interface LunaTVPlayerController : UIViewController
+- (instancetype)initWithClient:(const std::shared_ptr<LunaClient> &)client
+                          game:(const Game &)game;
+@end
+
+@implementation LunaTVPlayerController {
+    std::shared_ptr<LunaClient> _playerClient;
+    Game _game;
+    std::shared_ptr<TVPlayback> _playback;
+    std::unique_ptr<lunaone::apple::MetalVideoRenderer> _renderer;
+    CADisplayLink *_displayLink;
+    UIStackView *_panel;
+    UILabel *_playerStatus;
+    UIButton *_exitButton;
+    BOOL _started;
+    BOOL _stopping;
+    BOOL _dismissOnStop;
+    BOOL _audioActive;
+    BOOL _idleTimerChanged;
+    BOOL _previousIdleTimer;
+    NSUInteger _renderFailures;
+    CFTimeInterval _startedAt;
+    CFTimeInterval _lastFrameAt;
+}
+- (instancetype)initWithClient:(const std::shared_ptr<LunaClient> &)client game:(const Game &)game {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _playerClient = client;
+        _game = game;
+        self.modalPresentationStyle = UIModalPresentationFullScreen;
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = UIColor.blackColor;
+    UILabel *title = CatalogLabel(Text(_game.title), 58, YES);
+    title.textAlignment = NSTextAlignmentCenter;
+    _playerStatus = CatalogLabel(@"Preparando partida…", 32, NO);
+    _playerStatus.textAlignment = NSTextAlignmentCenter;
+    _exitButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+    cfg.title = @"Volver al catálogo";
+    _exitButton.configuration = cfg;
+    [_exitButton addTarget:self action:@selector(closePlayer) forControlEvents:UIControlEventPrimaryActionTriggered];
+    _panel = [[UIStackView alloc] initWithArrangedSubviews:@[title, _playerStatus, _exitButton]];
+    _panel.axis = UILayoutConstraintAxisVertical;
+    _panel.alignment = UIStackViewAlignmentCenter;
+    _panel.spacing = 36;
+    _panel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_panel];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [_panel.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [_panel.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [_panel.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-100],
+        [_exitButton.widthAnchor constraintEqualToConstant:480],
+        [_exitButton.heightAnchor constraintEqualToConstant:88]
+    ]];
+    UITapGestureRecognizer *back = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closePlayer)];
+    back.allowedPressTypes = @[@(UIPressTypeMenu)];
+    [self.view addGestureRecognizer:back];
+}
+- (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments {
+    if (_panel && !_panel.hidden) return @[_exitButton];
+    return [super preferredFocusEnvironments];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (_renderer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _renderer->Layer().frame = self.view.bounds;
+        _renderer->Layer().contentsScale = self.view.window ? self.view.window.screen.scale : 1.0;
+        [CATransaction commit];
+    }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_started) return;
+    _started = YES;
+    try {
+        PrepareTVStorage();
+        _renderer = lunaone::apple::MetalVideoRenderer::Create({0.0f, 0.0f, false});
+        if (!_renderer) throw std::runtime_error("Metal unavailable");
+        [self.view.layer insertSublayer:_renderer->Layer() atIndex:0];
+        [self viewDidLayoutSubviews];
+        NSError *audioError = nil;
+        AVAudioSession *audioSession = AVAudioSession.sharedInstance;
+        if (![audioSession setCategory:AVAudioSessionCategoryPlayback error:&audioError] ||
+            ![audioSession setActive:YES error:&audioError]) {
+            throw std::runtime_error("audio session unavailable");
+        }
+        _audioActive = YES;
+        _previousIdleTimer = UIApplication.sharedApplication.idleTimerDisabled;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+        _idleTimerChanged = YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(enteredBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioInterrupted:) name:AVAudioSessionInterruptionNotification object:audioSession];
+        _playback = std::make_shared<TVPlayback>(_playerClient, _game);
+        _playerStatus.text = @"Conectando con Amazon Luna… Pulsa Atrás para salir.";
+        _startedAt = CACurrentMediaTime();
+        _playback->stream.Start();
+        _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame:)];
+        _displayLink.preferredFramesPerSecond = 60;
+        [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    } catch (const std::exception &error) {
+        NSString *message = std::string(error.what()) == "Metal unavailable"
+            ? @"No se pudo iniciar el renderizador Metal." : TVStreamError(error.what());
+        [self stopPlaybackWithMessage:message dismiss:NO];
+    } catch (...) {
+        [self stopPlaybackWithMessage:@"Error al preparar el reproductor." dismiss:NO];
+    }
+}
+- (void)renderFrame:(CADisplayLink *)link {
+    if (!_playback || _stopping) return;
+    if (_playback->stream.Finished()) {
+        [self stopPlaybackWithMessage:TVStreamError(_playback->stream.Error()) dismiss:NO];
+        return;
+    }
+    if (CVImageBufferRef image = _playback->video.TakeFrame()) {
+        bool rendered = _renderer && _renderer->Render(image);
+        CFRelease(image);
+        if (rendered) {
+            _renderFailures = 0;
+            _lastFrameAt = CACurrentMediaTime();
+            _panel.hidden = YES;
+        } else if (++_renderFailures >= 60) {
+            [self stopPlaybackWithMessage:@"Metal no ha podido mostrar el vídeo." dismiss:NO];
+            return;
+        }
+    }
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (_lastFrameAt > 0 && now - _lastFrameAt > 15) {
+        [self stopPlaybackWithMessage:@"La imagen se ha interrumpido. Vuelve a conectar." dismiss:NO];
+    } else if (_lastFrameAt == 0 && now - _startedAt > 180) {
+        [self stopPlaybackWithMessage:@"No se ha recibido vídeo en el tiempo previsto." dismiss:NO];
+    }
+}
+- (void)closePlayer {
+    [self stopPlaybackWithMessage:nil dismiss:YES];
+}
+- (void)enteredBackground:(NSNotification *)note {
+    [self closePlayer];
+}
+- (void)audioInterrupted:(NSNotification *)note {
+    if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan)
+        [self stopPlaybackWithMessage:@"El sistema ha interrumpido el audio." dismiss:NO];
+}
+- (void)stopPlaybackWithMessage:(NSString *)message dismiss:(BOOL)dismiss {
+    _dismissOnStop = _dismissOnStop || dismiss;
+    if (_stopping) return;
+    _stopping = YES;
+    [_displayLink invalidate];
+    _displayLink = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    _panel.hidden = NO;
+    _playerStatus.text = @"Cerrando conexión…";
+    _exitButton.enabled = NO;
+    auto playback = std::make_shared<std::shared_ptr<TVPlayback>>(std::move(_playback));
+    // La desconexión puede esperar a la red: nunca bloquear el hilo de tvOS.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            if (*playback) {
+                try { (*playback)->stream.Stop(true); } catch (...) {}
+                playback->reset();
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_renderer) {
+                    [self->_renderer->Layer() removeFromSuperlayer];
+                    self->_renderer.reset();
+                }
+                if (self->_audioActive) {
+                    [AVAudioSession.sharedInstance setActive:NO error:NULL];
+                    self->_audioActive = NO;
+                }
+                if (self->_idleTimerChanged) {
+                    UIApplication.sharedApplication.idleTimerDisabled = self->_previousIdleTimer;
+                    self->_idleTimerChanged = NO;
+                }
+                self->_stopping = NO;
+                self->_exitButton.enabled = YES;
+                self->_playerStatus.text = message ?: @"Partida finalizada.";
+                [self setNeedsFocusUpdate];
+                if (self->_dismissOnStop) [self dismissViewControllerAnimated:YES completion:nil];
+            });
+        }
+    });
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed && (_playback || _displayLink))
+        [self stopPlaybackWithMessage:nil dismiss:NO];
+}
+@end
 
 @interface LunaGameCell : UICollectionViewCell
 @property(nonatomic, strong) UIImageView *artwork;
@@ -532,10 +774,27 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
             if (!game->publisher.empty()) [parts addObject:[@"Distribuidor: " stringByAppendingString:Text(game->publisher)]];
             if (!game->age_rating.empty()) [parts addObject:[@"Edad: " stringByAppendingString:Text(game->age_rating)]];
             if (!game->offer_tag.empty()) [parts addObject:Text(game->offer_tag)];
-            [parts addObject:@"La reproducción se incorporará en el siguiente módulo."];
+            if (game->play_token.empty() || game->game_id.empty())
+                [parts addObject:@"Amazon no ha confirmado el permiso para jugar a este título."];
             NSString *message = [parts componentsJoinedByString:@"\n\n"];
             if (message.length > 850) message = [[message substringToIndex:850] stringByAppendingString:@"…"];
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:Text(game->title) message:message preferredStyle:UIAlertControllerStyleAlert];
+            if (complete && !game->play_token.empty() && !game->game_id.empty()) {
+                [alert addAction:[UIAlertAction actionWithTitle:@"Jugar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    // Esperar a que el diálogo termine de cerrarse antes de presentar el jugador.
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self->_closed) return;
+                        LunaTVPlayerController *player = [[LunaTVPlayerController alloc] initWithClient:client game:*game];
+                        if (self.presentedViewController) {
+                            [self dismissViewControllerAnimated:YES completion:^{
+                                if (!self->_closed) [self presentViewController:player animated:YES completion:nil];
+                            }];
+                        } else {
+                            [self presentViewController:player animated:YES completion:nil];
+                        }
+                    });
+                }]];
+            }
             [alert addAction:[UIAlertAction actionWithTitle:@"Volver" style:UIAlertActionStyleCancel handler:nil]];
             [self presentViewController:alert animated:YES completion:nil];
         });
@@ -736,7 +995,7 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.5 · Cliente no oficial"
+        [self label:@"LunaTV v0.7 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];

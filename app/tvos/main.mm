@@ -1,7 +1,9 @@
 
 #import <UIKit/UIKit.h>
+#import <Security/Security.h>
 
 #include "luna/amazon_auth.hpp"
+#include "luna/luna_client.hpp"
 #include "ui/device_qr.hpp"
 
 #include <atomic>
@@ -18,6 +20,84 @@ using namespace lunanx::luna;
 static NSString *Text(const std::string &value) {
     return [NSString stringWithUTF8String:
         value.c_str()] ?: @"";
+}
+
+// Solo el llavero conserva el token; los cookies se renuevan en memoria.
+static NSDictionary *SessionQuery() {
+    return @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"com.jarturo169.lunatv.amazon",
+        (__bridge id)kSecAttrAccount: @"registration-v1"
+    };
+}
+
+static OSStatus SaveSession(const DeviceRegistration &r) {
+    if (r.refresh_token.empty() || r.device_serial.empty() ||
+        r.market_code != "es") return errSecParam;
+    NSDictionary *record = @{
+        @"market": Text(r.market_code),
+        @"serial": Text(r.device_serial),
+        @"token": Text(r.refresh_token),
+        @"name": Text(r.customer_name)
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:record
+                                                   options:0 error:nullptr];
+    if (!data) return errSecParam;
+    NSDictionary *values = @{(__bridge id)kSecValueData: data};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)SessionQuery(),
+                                    (__bridge CFDictionaryRef)values);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *item = [SessionQuery() mutableCopy];
+        item[(__bridge id)kSecValueData] = data;
+        item[(__bridge id)kSecAttrAccessible] =
+            (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        status = SecItemAdd((__bridge CFDictionaryRef)item, nullptr);
+    }
+    return status;
+}
+
+static OSStatus LoadSession(DeviceRegistration &r) {
+    NSMutableDictionary *query = [SessionQuery() mutableCopy];
+    query[(__bridge id)kSecReturnData] = @YES;
+    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef result = nullptr;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status != errSecSuccess) return status;
+    NSData *data = CFBridgingRelease(result);
+    if (![data isKindOfClass:NSData.class]) return errSecDecode;
+    id record = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+    if (![record isKindOfClass:NSDictionary.class]) return errSecDecode;
+    for (NSString *key in @[@"market", @"serial", @"token", @"name"]) {
+        if (![record[key] isKindOfClass:NSString.class]) return errSecDecode;
+    }
+    NSString *market = record[@"market"];
+    NSString *serial = record[@"serial"];
+    NSString *token = record[@"token"];
+    NSString *name = record[@"name"];
+    if (![market isEqualToString:@"es"] || !serial.length || !token.length)
+        return errSecDecode;
+    r.market_code = market.UTF8String;
+    r.device_serial = serial.UTF8String;
+    r.refresh_token = token.UTF8String;
+    r.customer_name = name.UTF8String;
+    r.cookies.clear();
+    return errSecSuccess;
+}
+
+static OSStatus DeleteSession() {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)SessionQuery());
+    return status == errSecItemNotFound ? errSecSuccess : status;
+}
+
+static void PrepareTVStorage() {
+    NSURL *cache = [NSFileManager.defaultManager
+        URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    if (!cache) throw std::runtime_error("No se encuentra la carpeta Cache de tvOS");
+    NSURL *dataPath = [cache URLByAppendingPathComponent:@"LunaTV" isDirectory:YES];
+    if (!dataPath.fileSystemRepresentation ||
+        setenv("LUNAONE_DATA_DIR", dataPath.fileSystemRepresentation, 1) != 0)
+        throw std::runtime_error("No se pudo configurar el almacenamiento tvOS");
+    lunanx::PrepareAppStorage();
 }
 
 // Generar imagen QR
@@ -86,6 +166,8 @@ static UIImage *CreateQR(const std::string &url) {
     DeviceRegistration _registration;
     BOOL _signingIn;
     BOOL _signedIn;
+    BOOL _restoring;
+    BOOL _hasSavedSession;
 }
 
 - (UILabel *)label:(NSString *)text
@@ -250,7 +332,7 @@ static UIImage *CreateQR(const std::string &url) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.2 · Cliente no oficial"
+        [self label:@"LunaTV v0.3 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];
@@ -309,6 +391,8 @@ static UIImage *CreateQR(const std::string &url) {
                 self.view.safeAreaLayoutGuide.bottomAnchor
             constant:-10]
     ]];
+
+    [self restoreSession];
 }
 
 // Enfoque automatico con el mando
@@ -339,11 +423,149 @@ static UIImage *CreateQR(const std::string &url) {
     self.logo.hidden = NO;
 }
 
+// Actualizaciones de interfaz y estado: siempre en el hilo principal.
+- (void)showSignedIn:(const DeviceRegistration &)registration
+             message:(NSString *)message
+               color:(UIColor *)color {
+    _registration = registration;
+    _signedIn = YES;
+    NSString *name = Text(registration.customer_name);
+    self.headline.text = name.length
+        ? [NSString stringWithFormat:@"¡Bienvenido, %@!", name]
+        : @"¡Bienvenido a LunaTV!";
+    self.statusLabel.text = message;
+    self.statusLabel.textColor = color;
+    [self setButtonTitle:@"Cerrar sesión"];
+    self.loginButton.enabled = YES;
+    [self setNeedsFocusUpdate];
+}
+
+- (void)showWelcome {
+    _signedIn = NO;
+    _registration = DeviceRegistration{};
+    [self hideChallenge];
+    self.headline.text = @"Tu próxima partida empieza aquí";
+    self.statusLabel.text = @"Disfruta de Amazon Luna en tu Apple TV";
+    self.statusLabel.textColor = UIColor.lightGrayColor;
+    [self setButtonTitle:@"Iniciar sesión con Amazon"];
+    self.loginButton.enabled = YES;
+    [self setNeedsFocusUpdate];
+}
+
+- (void)restoreFailed:(NSString *)message {
+    _restoring = NO;
+    _hasSavedSession = YES;
+    self.headline.text = @"No se pudo recuperar la sesión";
+    self.statusLabel.text = message;
+    self.statusLabel.textColor = UIColor.systemOrangeColor;
+    [self setButtonTitle:@"Opciones de sesión"];
+    self.loginButton.enabled = YES;
+    [self setNeedsFocusUpdate];
+}
+
+- (void)restoreSession {
+    if (_restoring || _signingIn || _signedIn) return;
+    _restoring = YES;
+    self.headline.text = @"Recuperando sesión";
+    self.statusLabel.text = @"Comprobando la sesión guardada...";
+    self.statusLabel.textColor = UIColor.lightGrayColor;
+    [self setButtonTitle:@"Conectando..."];
+    self.loginButton.enabled = NO;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto registration = std::make_shared<DeviceRegistration>();
+        OSStatus status = LoadSession(*registration);
+        if (status == errSecItemNotFound) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_restoring = NO;
+                self->_hasSavedSession = NO;
+                [self showWelcome];
+            });
+            return;
+        }
+        if (status == errSecMissingEntitlement) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_restoring = NO;
+                self->_hasSavedSession = NO;
+                [self showWelcome];
+                self.statusLabel.text = @"La firma no permite acceder al llavero. Puedes iniciar sesión sin guardarla.";
+                self.statusLabel.textColor = UIColor.systemOrangeColor;
+            });
+            return;
+        }
+        if (status != errSecSuccess) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self restoreFailed:[NSString stringWithFormat:
+                    @"No se pudo leer el llavero (OSStatus %d).", (int)status]];
+            });
+            return;
+        }
+        try {
+            PrepareTVStorage();
+            registration->cookies = AmazonAuth::RefreshCookies(*registration);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_restoring = NO;
+                self->_hasSavedSession = YES;
+                [self showSignedIn:*registration
+                    message:@"Sesión de Amazon recuperada automáticamente"
+                    color:UIColor.systemGreenColor];
+            });
+        } catch (const SignInRequired &) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self restoreFailed:@"Amazon solicita volver a vincular la cuenta. Puedes olvidar la sesión."];
+            });
+        } catch (const std::exception &) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self restoreFailed:@"No se pudo renovar la sesión. Puedes reintentar sin perderla."];
+            });
+        }
+    });
+}
+
+// Cierre local: no revoca el dispositivo en los servidores de Amazon.
+- (void)forgetSession {
+    OSStatus status = DeleteSession();
+    if (status != errSecSuccess && _hasSavedSession) {
+        self.statusLabel.text = [NSString stringWithFormat:
+            @"No se pudo borrar el llavero (OSStatus %d).", (int)status];
+        self.statusLabel.textColor = UIColor.systemRedColor;
+        return;
+    }
+    _hasSavedSession = NO;
+    [self showWelcome];
+}
+
+- (void)showSessionOptions {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Sesión de Amazon"
+        message:@"Puedes reintentar o eliminar la sesión guardada de este Apple TV."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Reintentar"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self restoreSession];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Olvidar sesión local"
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            [self forgetSession];
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancelar"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 // Inicio de sesion real
 
 - (void)loginPressed {
 
+    if (_restoring) return;
+
     if (_signedIn) {
+        [self forgetSession];
+        return;
+    }
+
+    if (_hasSavedSession) {
+        [self showSessionOptions];
         return;
     }
 
@@ -387,38 +609,7 @@ static UIImage *CreateQR(const std::string &url) {
 
         try {
 
-            // Configurar almacenamiento compatible con tvOS
-
-            NSURL *cache = [
-                NSFileManager.defaultManager
-                URLsForDirectory:NSCachesDirectory
-                inDomains:NSUserDomainMask
-            ].firstObject;
-
-            if (!cache) {
-                throw std::runtime_error(
-                    "No se encuentra la carpeta Cache de tvOS"
-                );
-            }
-
-            NSURL *dataPath = [
-                cache URLByAppendingPathComponent:@"LunaTV"
-                isDirectory:YES
-            ];
-
-            if (!dataPath.fileSystemRepresentation ||
-                setenv("LUNAONE_DATA_DIR",
-                       dataPath.fileSystemRepresentation,
-                       1) != 0) {
-
-                throw std::runtime_error(
-                    "No se pudo configurar el almacenamiento tvOS"
-                );
-            }
-
-            // Crear la carpeta con los permisos necesarios
-
-            lunanx::PrepareAppStorage();
+            PrepareTVStorage();
 
             // Iniciar autenticacion con Amazon
 
@@ -499,29 +690,14 @@ static UIImage *CreateQR(const std::string &url) {
                     return;
                 }
 
-                // Conservar la sesion en memoria
-
-                self->_registration = *registration;
-                self->_signedIn = YES;
-
-                NSString *name =
-                    Text(registration->customer_name);
-
-                self.headline.text =
-                    name.length > 0
-                    ? [NSString stringWithFormat:
-                        @"¡Bienvenido, %@!", name]
-                    : @"¡Bienvenido a LunaTV!";
-
-                self.statusLabel.text =
-                    @"Cuenta de Amazon vinculada correctamente";
-
-                self.statusLabel.textColor =
-                    UIColor.systemGreenColor;
-
-                [self setButtonTitle:@"Sesión iniciada"];
-
-                self.loginButton.enabled = NO;
+                OSStatus status = SaveSession(*registration);
+                self->_hasSavedSession = (status == errSecSuccess);
+                NSString *message = self->_hasSavedSession
+                    ? @"Cuenta vinculada y sesión guardada de forma segura"
+                    : [NSString stringWithFormat:
+                        @"Cuenta vinculada, pero no se pudo guardar la sesión (OSStatus %d).", (int)status];
+                [self showSignedIn:*registration message:message
+                    color:self->_hasSavedSession ? UIColor.systemGreenColor : UIColor.systemOrangeColor];
             });
 
 

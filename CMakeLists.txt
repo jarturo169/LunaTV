@@ -458,7 +458,9 @@ find_library(LUNATV_COREGRAPHICS CoreGraphics REQUIRED)
         PROPERTIES MACOSX_PACKAGE_LOCATION Resources
     )
 
-    target_compile_options(LunaTV PRIVATE -fobjc-arc)
+    target_compile_options(LunaTV PRIVATE
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+)
     
     
     target_link_libraries(LunaTV PRIVATE
@@ -486,5 +488,51 @@ find_library(LUNATV_COREGRAPHICS CoreGraphics REQUIRED)
         XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
         XCODE_GENERATE_SCHEME ON
     )
+
+    # LunaTV - Native video and audio playback
+
+    if(LUNACORE_BUILD_STREAM)
+
+        target_sources(LunaTV PRIVATE
+            app/apple/video_decoder.mm
+            app/apple/metal_video_renderer.mm
+            app/apple/audio_output.cpp
+        )
+
+        target_include_directories(LunaTV PRIVATE
+            app/apple
+        )
+
+        target_link_libraries(LunaTV PRIVATE
+            LunaONE::Stream
+            opus
+        )
+
+        foreach(framework IN ITEMS
+            AVFoundation
+            AudioToolbox
+            CoreFoundation
+            CoreMedia
+            CoreVideo
+            GameController
+            Metal
+            Network
+            VideoToolbox
+        )
+
+            find_library(
+                LUNATV_${framework}
+                ${framework}
+                REQUIRED
+            )
+
+            target_link_libraries(LunaTV PRIVATE
+                ${LUNATV_${framework}}
+            )
+
+        endforeach()
+
+    endif()
+
 
 endif()

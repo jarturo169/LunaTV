@@ -3,6 +3,7 @@
 #import <Security/Security.h>
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <GameController/GameController.h>
 
 #include "luna/amazon_auth.hpp"
 #include "luna/luna_client.hpp"
@@ -191,6 +192,40 @@ struct TVPlayback {
           }) {}
 };
 
+// Mando físico: el protocolo de Luna utiliza la disposición XInput.
+static GCController *TVActiveGamepad(GCController *previous) {
+    if (previous.extendedGamepad && [GCController.controllers containsObject:previous])
+        return previous;
+    GCController *current = GCController.current;
+    if (current.extendedGamepad) return current;
+    for (GCController *controller in GCController.controllers)
+        if (controller.extendedGamepad) return controller;
+    return nil;
+}
+
+static lunanx::input::GamepadState TVReadGamepad(GCExtendedGamepad *pad) {
+    using namespace lunanx::input;
+    GamepadState state;
+    if (!pad) return state;
+    const struct { GCControllerButtonInput *button; XInputButton mask; } buttons[] = {
+        {pad.buttonA, kA}, {pad.buttonB, kB}, {pad.buttonX, kX}, {pad.buttonY, kY},
+        {pad.dpad.up, kDpadUp}, {pad.dpad.down, kDpadDown},
+        {pad.dpad.left, kDpadLeft}, {pad.dpad.right, kDpadRight},
+        {pad.leftShoulder, kLeftShoulder}, {pad.rightShoulder, kRightShoulder},
+        {pad.leftThumbstickButton, kLeftThumb}, {pad.rightThumbstickButton, kRightThumb},
+        {pad.buttonMenu, kStart}, {pad.buttonOptions, kBack}
+    };
+    for (const auto &item : buttons)
+        if (item.button.isPressed) state.buttons |= item.mask;
+    state.left_x = AxisToXInput(pad.leftThumbstick.xAxis.value);
+    state.left_y = AxisToXInput(pad.leftThumbstick.yAxis.value);
+    state.right_x = AxisToXInput(pad.rightThumbstick.xAxis.value);
+    state.right_y = AxisToXInput(pad.rightThumbstick.yAxis.value);
+    state.left_trigger = static_cast<std::uint8_t>(std::lround(255.0f * std::clamp(pad.leftTrigger.value, 0.0f, 1.0f)));
+    state.right_trigger = static_cast<std::uint8_t>(std::lround(255.0f * std::clamp(pad.rightTrigger.value, 0.0f, 1.0f)));
+    return state;
+}
+
 // No mostrar respuestas HTTP completas, que podrían contener credenciales.
 static NSString *TVStreamError(const std::string &error) {
     if (error.empty()) return @"La transmisión ha finalizado.";
@@ -206,7 +241,7 @@ static NSString *TVStreamError(const std::string &error) {
 }
 }
 
-@interface LunaTVPlayerController : UIViewController
+@interface LunaTVPlayerController : GCEventViewController
 - (instancetype)initWithClient:(const std::shared_ptr<LunaClient> &)client
                           game:(const Game &)game;
 @end
@@ -229,6 +264,8 @@ static NSString *TVStreamError(const std::string &error) {
     NSUInteger _renderFailures;
     CFTimeInterval _startedAt;
     CFTimeInterval _lastFrameAt;
+    GCController *_gamepad;
+    BOOL _capturingGamepad;
 }
 - (instancetype)initWithClient:(const std::shared_ptr<LunaClient> &)client game:(const Game &)game {
     self = [super initWithNibName:nil bundle:nil];
@@ -243,6 +280,7 @@ static NSString *TVStreamError(const std::string &error) {
     [super viewDidLoad];
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     self.view.backgroundColor = UIColor.blackColor;
+    self.controllerUserInteractionEnabled = YES;
     UILabel *title = CatalogLabel(Text(_game.title), 58, YES);
     title.textAlignment = NSTextAlignmentCenter;
     _playerStatus = CatalogLabel(@"Preparando partida…", 32, NO);
@@ -321,6 +359,37 @@ static NSString *TVStreamError(const std::string &error) {
         [self stopPlaybackWithMessage:@"Error al preparar el reproductor." dismiss:NO];
     }
 }
+// UIKit controla los menús; GameController controla el juego.
+- (void)setGamepadCapture:(BOOL)capture {
+    if (_capturingGamepad == capture) return;
+    _capturingGamepad = capture;
+    self.controllerUserInteractionEnabled = !capture;
+    UIViewController *root = self.view.window.rootViewController;
+    if ([root isKindOfClass:GCEventViewController.class])
+        ((GCEventViewController *)root).controllerUserInteractionEnabled = !capture;
+}
+
+- (BOOL)updateGamepad {
+    if (!_playback || _stopping || _lastFrameAt == 0) return YES;
+    GCController *controller = TVActiveGamepad(_gamepad);
+    if (controller != _gamepad) {
+        _playback->stream.SetGamepad(lunanx::input::GamepadState{});
+        _gamepad = controller;
+        _playback->stream.SetControllerConnected(controller != nil);
+    }
+    [self setGamepadCapture:controller != nil];
+    if (!controller) return YES;
+    const auto state = TVReadGamepad(controller.extendedGamepad);
+    // L3 + R3 + RB/R1 sale de la partida; no se envía la combinación al juego.
+    if (lunanx::input::ExitStreamChord(state)) {
+        _playback->stream.SetGamepad(lunanx::input::GamepadState{});
+        [self closePlayer];
+        return NO;
+    }
+    _playback->stream.SetGamepad(state);
+    return YES;
+}
+
 - (void)renderFrame:(CADisplayLink *)link {
     if (!_playback || _stopping) return;
     if (_playback->stream.Finished()) {
@@ -339,6 +408,7 @@ static NSString *TVStreamError(const std::string &error) {
             return;
         }
     }
+    if (![self updateGamepad]) return;
     const CFTimeInterval now = CACurrentMediaTime();
     if (_lastFrameAt > 0 && now - _lastFrameAt > 15) {
         [self stopPlaybackWithMessage:@"La imagen se ha interrumpido. Vuelve a conectar." dismiss:NO];
@@ -360,6 +430,12 @@ static NSString *TVStreamError(const std::string &error) {
     _dismissOnStop = _dismissOnStop || dismiss;
     if (_stopping) return;
     _stopping = YES;
+    [self setGamepadCapture:NO];
+    if (_playback) {
+        _playback->stream.SetGamepad(lunanx::input::GamepadState{});
+        _playback->stream.SetControllerConnected(false);
+    }
+    _gamepad = nil;
     [_displayLink invalidate];
     _displayLink = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -802,7 +878,7 @@ static NSString *TVStreamError(const std::string &error) {
 }
 @end
 
-@interface LunaTVController : UIViewController
+@interface LunaTVController : GCEventViewController
 
 @property(nonatomic, strong) UIButton *loginButton;
 @property(nonatomic, strong) UIButton *logoutButton;
@@ -995,7 +1071,7 @@ static NSString *TVStreamError(const std::string &error) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.7 · Cliente no oficial"
+        [self label:@"LunaTV v0.8 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];
@@ -1454,8 +1530,9 @@ static NSString *TVStreamError(const std::string &error) {
     self.window = [[UIWindow alloc]
         initWithFrame:UIScreen.mainScreen.bounds];
 
-    self.window.rootViewController =
-        [[LunaTVController alloc] init];
+    LunaTVController *root = [[LunaTVController alloc] init];
+    root.controllerUserInteractionEnabled = YES;
+    self.window.rootViewController = root;
 
     [self.window makeKeyAndVisible];
 

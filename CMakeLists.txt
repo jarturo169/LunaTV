@@ -458,9 +458,11 @@ find_library(LUNATV_COREGRAPHICS CoreGraphics REQUIRED)
         PROPERTIES MACOSX_PACKAGE_LOCATION Resources
     )
 
-    target_compile_options(LunaTV PRIVATE
-    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
-)
+    # Xcode needs ARC on each Objective-C++ translation unit, not on audio_output.cpp.
+    set_property(SOURCE app/tvos/main.mm
+        app/apple/video_decoder.mm
+        app/apple/metal_video_renderer.mm
+        APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)
     
     
     target_link_libraries(LunaTV PRIVATE
@@ -480,6 +482,7 @@ find_library(LUNATV_COREGRAPHICS CoreGraphics REQUIRED)
         MACOSX_BUNDLE_SHORT_VERSION_STRING "0.3.0"
         MACOSX_BUNDLE_BUNDLE_VERSION "3"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.jarturo169.lunatv"
+        XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "3"
         XCODE_ATTRIBUTE_TVOS_DEPLOYMENT_TARGET "17.0"
         XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"

@@ -93,6 +93,6 @@ jobs:
       - name: Publicar archivo IPA
         uses: actions/upload-artifact@v4
         with:
-          name: LunaTV-v0.6-dev
+          name: LunaTV-v1.0-rc1
           path: dist/LunaTV.ipa
           if-no-files-found: error

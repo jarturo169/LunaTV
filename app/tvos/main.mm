@@ -6,6 +6,8 @@
 #include "luna/luna_client.hpp"
 #include "ui/device_qr.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <memory>
 #include <exception>
@@ -149,9 +151,332 @@ static UIImage *CreateQR(const std::string &url) {
     }];
 }
 
+// Catálogo nativo de LunaTV. Las peticiones se realizan fuera del hilo de UI.
+static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
+    label.textColor = UIColor.whiteColor;
+    label.numberOfLines = 0;
+    return label;
+}
+
+@interface LunaGameCell : UICollectionViewCell
+@property(nonatomic, strong) UIImageView *artwork;
+@property(nonatomic, strong) UILabel *gameTitle;
+@property(nonatomic, strong) UILabel *offer;
+@property(nonatomic, copy) NSString *imageKey;
+@property(nonatomic, strong) NSURLSessionDataTask *imageTask;
+@end
+
+@implementation LunaGameCell
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.contentView.backgroundColor = [UIColor colorWithRed:0.19 green:0.13 blue:0.29 alpha:1];
+    self.contentView.layer.cornerRadius = 16;
+    self.contentView.clipsToBounds = YES;
+    self.artwork = [[UIImageView alloc] init];
+    self.artwork.contentMode = UIViewContentModeScaleAspectFill;
+    self.artwork.clipsToBounds = YES;
+    self.artwork.backgroundColor = [UIColor colorWithRed:0.26 green:0.19 blue:0.40 alpha:1];
+    self.gameTitle = CatalogLabel(@"", 27, YES);
+    self.gameTitle.numberOfLines = 2;
+    self.offer = CatalogLabel(@"", 20, NO);
+    self.offer.numberOfLines = 1;
+    self.offer.textColor = [UIColor colorWithRed:0.78 green:0.69 blue:1 alpha:1];
+    UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[self.gameTitle,self.offer]];
+    labels.axis = UILayoutConstraintAxisVertical;
+    labels.spacing = 4;
+    self.artwork.translatesAutoresizingMaskIntoConstraints = NO;
+    labels.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.contentView addSubview:self.artwork];
+    [self.contentView addSubview:labels];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.artwork.topAnchor constraintEqualToAnchor:self.contentView.topAnchor],
+        [self.artwork.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor],
+        [self.artwork.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor],
+        [self.artwork.heightAnchor constraintEqualToAnchor:self.contentView.widthAnchor multiplier:0.5625],
+        [labels.topAnchor constraintEqualToAnchor:self.artwork.bottomAnchor constant:10],
+        [labels.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:14],
+        [labels.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-14],
+        [labels.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8]
+    ]];
+    return self;
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self.imageTask cancel];
+    self.imageTask = nil;
+    self.imageKey = nil;
+    self.artwork.image = nil;
+    self.gameTitle.text = @"";
+    self.offer.text = @"";
+}
+- (BOOL)canBecomeFocused { return YES; }
+- (void)didUpdateFocusInContext:(UIFocusUpdateContext *)context
+      withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {
+    [super didUpdateFocusInContext:context withAnimationCoordinator:coordinator];
+    BOOL focused = context.nextFocusedView == self;
+    [coordinator addCoordinatedAnimations:^{
+        self.transform = focused ? CGAffineTransformMakeScale(1.05,1.05) : CGAffineTransformIdentity;
+        self.contentView.layer.borderWidth = focused ? 4 : 0;
+        self.contentView.layer.borderColor = UIColor.whiteColor.CGColor;
+    } completion:nil];
+}
+@end
+
+@interface LunaShelfHeader : UICollectionReusableView
+@property(nonatomic,strong) UILabel *heading;
+@end
+@implementation LunaShelfHeader
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.heading = CatalogLabel(@"",36,YES);
+    self.heading.numberOfLines = 1;
+    self.heading.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:self.heading];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.heading.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
+        [self.heading.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12],
+        [self.heading.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]
+    ]];
+    return self;
+}
+@end
+
+@interface LunaCatalogController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+- (instancetype)initWithRegistration:(const DeviceRegistration &)registration;
+@property(nonatomic,strong) UICollectionView *collection;
+@property(nonatomic,strong) UILabel *status;
+@property(nonatomic,strong) UIButton *reloadButton;
+@property(nonatomic,strong) UIButton *backButton;
+@property(nonatomic,strong) NSCache<NSString *,UIImage *> *imageCache;
+@property(nonatomic,strong) NSURLSession *artSession;
+@end
+
+@implementation LunaCatalogController {
+    DeviceRegistration _catalogRegistration;
+    std::shared_ptr<LunaClient> _client;
+    std::vector<Shelf> _shelves;
+    BOOL _loading;
+    BOOL _detailLoading;
+    BOOL _closed;
+}
+- (instancetype)initWithRegistration:(const DeviceRegistration &)registration {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) _catalogRegistration = registration;
+    return self;
+}
+- (UIButton *)button:(NSString *)title action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
+    config.title = title;
+    button.configuration = config;
+    [button addTarget:self action:action forControlEvents:UIControlEventPrimaryActionTriggered];
+    return button;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = [UIColor colorWithRed:0.09 green:0.06 blue:0.16 alpha:1];
+    self.imageCache = [[NSCache alloc] init];
+    self.imageCache.totalCostLimit = 32 * 1024 * 1024;
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.HTTPShouldSetCookies = NO;
+    config.HTTPCookieStorage = nil;
+    config.timeoutIntervalForRequest = 20;
+    config.HTTPMaximumConnectionsPerHost = 4;
+    self.artSession = [NSURLSession sessionWithConfiguration:config];
+
+    UILabel *title = CatalogLabel(@"LunaTV  ·  Biblioteca",52,YES);
+    self.backButton = [self button:@"Volver" action:@selector(closeCatalog)];
+    self.reloadButton = [self button:@"Actualizar" action:@selector(loadCatalog)];
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[title,self.reloadButton,self.backButton]];
+    bar.axis = UILayoutConstraintAxisHorizontal;
+    bar.alignment = UIStackViewAlignmentCenter;
+    bar.spacing = 30;
+    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    self.status = CatalogLabel(@"Conectando con Amazon Luna…",27,NO);
+    self.status.textColor = UIColor.lightGrayColor;
+    UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
+    layout.scrollDirection = UICollectionViewScrollDirectionVertical;
+    layout.minimumInteritemSpacing = 36;
+    layout.minimumLineSpacing = 40;
+    layout.sectionInset = UIEdgeInsetsMake(10,12,30,12);
+    layout.headerReferenceSize = CGSizeMake(1,70);
+    self.collection = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
+    self.collection.backgroundColor = UIColor.clearColor;
+    self.collection.dataSource = self;
+    self.collection.delegate = self;
+    self.collection.remembersLastFocusedIndexPath = YES;
+    [self.collection registerClass:LunaGameCell.class forCellWithReuseIdentifier:@"game"];
+    [self.collection registerClass:LunaShelfHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"shelf"];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[bar,self.status,self.collection]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 20;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:40],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-40],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
+        [self.backButton.widthAnchor constraintEqualToConstant:210],
+        [self.reloadButton.widthAnchor constraintEqualToConstant:250]
+    ]];
+    [self loadCatalog];
+}
+- (void)closeCatalog {
+    _closed = YES;
+    [self.artSession invalidateAndCancel];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed) {
+        _closed = YES;
+        [self.artSession invalidateAndCancel];
+    }
+}
+- (void)loadCatalog {
+    if (_loading || _detailLoading || _closed) return;
+    _loading = YES;
+    self.reloadButton.enabled = NO;
+    self.status.textColor = UIColor.lightGrayColor;
+    self.status.text = @"Conectando con Amazon Luna…";
+    auto registration = std::make_shared<DeviceRegistration>(_catalogRegistration);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        @autoreleasepool {
+            NSString *failure = nil;
+            auto client = std::shared_ptr<LunaClient>();
+            auto shelves = std::make_shared<std::vector<Shelf>>();
+            try {
+                PrepareTVStorage();
+                CookieJar jar;
+                jar.SetCookies(registration->cookies);
+                client = std::make_shared<LunaClient>(std::move(jar), *registration);
+                client->SignIn();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!self->_closed) self.status.text = @"Descargando biblioteca…";
+                });
+                *shelves = client->FetchShelves();
+                shelves->erase(std::remove_if(shelves->begin(), shelves->end(),
+                    [](const Shelf &s){ return s.games.empty(); }), shelves->end());
+            } catch (const SignInRequired &) {
+                failure = @"Amazon requiere una nueva vinculación. Vuelve y cierra la sesión.";
+            } catch (const std::exception &) {
+                failure = @"No se pudo cargar el catálogo de Luna. Comprueba la red y pulsa Actualizar.";
+            } catch (...) {
+                failure = @"Error inesperado al cargar el catálogo.";
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_closed) return;
+                self->_loading = NO;
+                self.reloadButton.enabled = YES;
+                if (failure) {
+                    self.status.text = failure;
+                    self.status.textColor = UIColor.systemOrangeColor;
+                    return;
+                }
+                self->_client = client;
+                self->_shelves = std::move(*shelves);
+                NSUInteger count = 0;
+                for (const auto &s : self->_shelves) count += s.games.size();
+                NSString *plan = Text(client->PlanLabel());
+                self.status.text = count ? [NSString stringWithFormat:@"%lu fichas mostradas%@",(unsigned long)count,
+                    plan.length ? [@" · " stringByAppendingString:plan] : @""] : @"Amazon no ha devuelto juegos en la biblioteca.";
+                [self.collection reloadData];
+                [self setNeedsFocusUpdate];
+            });
+        }
+    });
+}
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView {
+    return (NSInteger)_shelves.size();
+}
+- (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
+    return (NSInteger)_shelves[(size_t)section].games.size();
+}
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
+    CGFloat width = MAX(200, std::floor((CGRectGetWidth(collectionView.bounds)-24-3*36)/4));
+    return CGSizeMake(width, std::floor(width*0.5625)+110);
+}
+- (__kindof UICollectionReusableView *)collectionView:(UICollectionView *)collectionView viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)indexPath {
+    LunaShelfHeader *header = [collectionView dequeueReusableSupplementaryViewOfKind:kind withReuseIdentifier:@"shelf" forIndexPath:indexPath];
+    header.heading.text = Text(_shelves[(size_t)indexPath.section].title);
+    return header;
+}
+- (__kindof UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    LunaGameCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"game" forIndexPath:indexPath];
+    const Game &game = _shelves[(size_t)indexPath.section].games[(size_t)indexPath.item];
+    cell.gameTitle.text = Text(game.title);
+    cell.offer.text = Text(game.offer_tag);
+    [cell.imageTask cancel];
+    cell.imageTask = nil;
+    cell.artwork.image = nil;
+    NSString *key = Text(game.image_landscape.empty() ? game.image_portrait : game.image_landscape);
+    cell.imageKey = key;
+    UIImage *cached = [self.imageCache objectForKey:key];
+    if (cached) { cell.artwork.image = cached; return cell; }
+    NSURL *url = [NSURL URLWithString:key];
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"]) return cell;
+    __weak LunaGameCell *weakCell = cell;
+    NSCache *cache = self.imageCache;
+    cell.imageTask = [self.artSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (error || !data.length || data.length > 10*1024*1024) return;
+        if ([response isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse *)response).statusCode != 200) return;
+        UIImage *image = [UIImage imageWithData:data];
+        if (!image) return;
+        NSUInteger cost = (NSUInteger)(image.size.width*image.scale*image.size.height*image.scale*4);
+        [cache setObject:image forKey:key cost:cost];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LunaGameCell *target = weakCell;
+            if ([target.imageKey isEqualToString:key]) target.artwork.image = image;
+        });
+    }];
+    [cell.imageTask resume];
+    return cell;
+}
+- (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (_loading || _detailLoading || !_client || _closed) return;
+    _detailLoading = YES;
+    self.reloadButton.enabled = NO;
+    auto game = std::make_shared<Game>(_shelves[(size_t)indexPath.section].games[(size_t)indexPath.item]);
+    auto client = _client;
+    self.status.text = @"Cargando ficha del juego…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        BOOL complete = YES;
+        try { *game = client->FetchGameDetail(*game); }
+        catch (...) { complete = NO; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_closed) return;
+            self->_detailLoading = NO;
+            self.reloadButton.enabled = YES;
+            self.status.text = @"Selecciona un videojuego";
+            NSMutableArray<NSString *> *parts = [NSMutableArray array];
+            if (!complete) [parts addObject:@"No se pudo descargar la ficha completa."];
+            if (!game->description.empty()) [parts addObject:Text(game->description)];
+            if (!game->publisher.empty()) [parts addObject:[@"Distribuidor: " stringByAppendingString:Text(game->publisher)]];
+            if (!game->age_rating.empty()) [parts addObject:[@"Edad: " stringByAppendingString:Text(game->age_rating)]];
+            if (!game->offer_tag.empty()) [parts addObject:Text(game->offer_tag)];
+            [parts addObject:@"La reproducción se incorporará en el siguiente módulo."];
+            NSString *message = [parts componentsJoinedByString:@"\n\n"];
+            if (message.length > 850) message = [[message substringToIndex:850] stringByAppendingString:@"…"];
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:Text(game->title) message:message preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Volver" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+        });
+    });
+}
+@end
+
 @interface LunaTVController : UIViewController
 
 @property(nonatomic, strong) UIButton *loginButton;
+@property(nonatomic, strong) UIButton *logoutButton;
 @property(nonatomic, strong) UILabel *headline;
 @property(nonatomic, strong) UILabel *statusLabel;
 @property(nonatomic, strong) UILabel *codeLabel;
@@ -296,6 +621,14 @@ static UIImage *CreateQR(const std::string &url) {
            action:@selector(loginPressed)
  forControlEvents:UIControlEventPrimaryActionTriggered];
 
+    self.logoutButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *logoutConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    logoutConfig.title = @"Cerrar sesión";
+    self.logoutButton.configuration = logoutConfig;
+    [self.logoutButton addTarget:self action:@selector(confirmLogout)
+        forControlEvents:UIControlEventPrimaryActionTriggered];
+    self.logoutButton.hidden = YES;
+
     // Region
 
     const auto &market = FindAmazonMarket("es");
@@ -320,6 +653,7 @@ static UIImage *CreateQR(const std::string &url) {
             self.codeLabel,
             self.urlLabel,
             self.loginButton,
+            self.logoutButton,
             country
         ]];
 
@@ -332,7 +666,7 @@ static UIImage *CreateQR(const std::string &url) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.3 · Cliente no oficial"
+        [self label:@"LunaTV v0.4 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];
@@ -435,7 +769,8 @@ static UIImage *CreateQR(const std::string &url) {
         : @"¡Bienvenido a LunaTV!";
     self.statusLabel.text = message;
     self.statusLabel.textColor = color;
-    [self setButtonTitle:@"Cerrar sesión"];
+    [self setButtonTitle:@"Abrir catálogo"];
+    self.logoutButton.hidden = NO;
     self.loginButton.enabled = YES;
     [self setNeedsFocusUpdate];
 }
@@ -443,6 +778,7 @@ static UIImage *CreateQR(const std::string &url) {
 - (void)showWelcome {
     _signedIn = NO;
     _registration = DeviceRegistration{};
+    self.logoutButton.hidden = YES;
     [self hideChallenge];
     self.headline.text = @"Tu próxima partida empieza aquí";
     self.statusLabel.text = @"Disfruta de Amazon Luna en tu Apple TV";
@@ -535,6 +871,17 @@ static UIImage *CreateQR(const std::string &url) {
     [self showWelcome];
 }
 
+- (void)confirmLogout {
+    if (!_signedIn) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cerrar sesión"
+        message:@"Se eliminará la sesión guardada en este Apple TV."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cerrar sesión" style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) { [self forgetSession]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)showSessionOptions {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"Sesión de Amazon"
@@ -560,7 +907,11 @@ static UIImage *CreateQR(const std::string &url) {
     if (_restoring) return;
 
     if (_signedIn) {
-        [self forgetSession];
+        if (!self.presentedViewController) {
+            LunaCatalogController *catalog = [[LunaCatalogController alloc] initWithRegistration:_registration];
+            catalog.modalPresentationStyle = UIModalPresentationFullScreen;
+            [self presentViewController:catalog animated:YES completion:nil];
+        }
         return;
     }
 
@@ -703,8 +1054,13 @@ static UIImage *CreateQR(const std::string &url) {
 
         } catch (const std::exception &error) {
 
-            NSString *errorDetail =
-                [NSString stringWithUTF8String:error.what()];
+            // No mostrar cuerpos de respuesta o credenciales de Amazon en pantalla.
+            NSString *errorDetail = @"No se pudo completar la vinculación. Comprueba la conexión e inténtalo de nuevo.";
+            const std::string detail = error.what();
+            if (detail == "No se encuentra la carpeta Cache de tvOS" ||
+                detail == "No se pudo configurar el almacenamiento tvOS") {
+                errorDetail = Text(detail);
+            }
 
             if (errorDetail.length == 0) {
                 errorDetail = @"Error desconocido";

@@ -233,7 +233,10 @@ static void TVShowSettings(UIViewController *presenter) {
 
 // Reproductor nativo de tvOS. El cliente vive tanto como la sesión.
 namespace {
+enum class TVLaunchPhase { Checking, Regions, Requesting, Queued, Connecting };
 struct TVPlayback {
+    std::atomic<TVLaunchPhase> phase {TVLaunchPhase::Checking};
+    std::atomic<int> queuePosition {0};
     std::shared_ptr<LunaClient> client;
     lunaone::apple::VideoDecoder video;
     lunaone::apple::AudioOutput audio;
@@ -248,7 +251,20 @@ struct TVPlayback {
               [this](std::span<const std::uint8_t> bytes, std::uint16_t sequence) {
                   audio.Submit(bytes, sequence);
               },
-              {}
+              [this](const std::string &status) {
+                  // Solo estados conocidos: nunca mostrar URLs, tokens o respuestas HTTP.
+                  if (status.starts_with("Checking Luna")) phase.store(TVLaunchPhase::Checking);
+                  else if (status.starts_with("Preparing WebRTC") || status.starts_with("Nearest Luna region"))
+                      phase.store(TVLaunchPhase::Regions);
+                  else if (status.starts_with("Requesting a Luna")) phase.store(TVLaunchPhase::Requesting);
+                  else if (status.starts_with("Luna queue position ")) {
+                      int position = 0;
+                      try { position = std::stoi(status.substr(20)); } catch (...) {}
+                      queuePosition.store(std::max(0, position));
+                      phase.store(TVLaunchPhase::Queued);
+                  } else if (status.starts_with("Connecting to Luna") || status.starts_with("WebRTC "))
+                      phase.store(TVLaunchPhase::Connecting);
+              }
           }) {}
 };
 
@@ -293,6 +309,14 @@ static NSString *TVStreamError(const std::string &error) {
         return @"Amazon requiere el PIN parental. No se puede iniciar este juego desde LunaTV.";
     if (error.find("permission to launch") != std::string::npos)
         return @"Amazon no ha autorizado el inicio del juego. Comprueba su disponibilidad en tu cuenta.";
+    if (error.find("provisioning timed out") != std::string::npos)
+        return @"Amazon no ha asignado una partida a tiempo. Vuelve al catálogo y reintenta.";
+    if (error.find("declined the session") != std::string::npos)
+        return @"Amazon ha rechazado el inicio de la partida. Comprueba el acceso al juego.";
+    if (error.find("media connection stopped") != std::string::npos)
+        return @"Se ha perdido la conexión de vídeo con Amazon Luna. Vuelve a conectar.";
+    if (error.find("media callback failed") != std::string::npos)
+        return @"Error al procesar el vídeo o el audio recibido.";
     if (error.find("WebRTC") != std::string::npos)
         return @"No se pudo establecer la conexión WebRTC.";
     if (error.find("audio") != std::string::npos)
@@ -324,6 +348,8 @@ static NSString *TVStreamError(const std::string &error) {
     NSUInteger _renderFailures;
     CFTimeInterval _startedAt;
     CFTimeInterval _lastFrameAt;
+    CFTimeInterval _phaseAt;
+    TVLaunchPhase _lastPhase;
     GCController *_gamepad;
     BOOL _capturingGamepad;
     BOOL _menuOpen;
@@ -433,6 +459,7 @@ static NSString *TVStreamError(const std::string &error) {
     return button;
 }
 - (void)gameBackPressed {
+    if (self.presentedViewController) return;
     if (_menuOpen) {
         [self resumeGame];
     } else if (_playback && !_stopping && _lastFrameAt > 0) {
@@ -509,6 +536,8 @@ static NSString *TVStreamError(const std::string &error) {
         _playback = std::make_shared<TVPlayback>(_playerClient, _game);
         _playerStatus.text = @"Conectando con Amazon Luna… Pulsa Atrás para cancelar.";
         _startedAt = CACurrentMediaTime();
+        _phaseAt = _startedAt;
+        _lastPhase = TVLaunchPhase::Checking;
         _playback->stream.Start();
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame:)];
         _displayLink.preferredFramesPerSecond = 60;
@@ -591,14 +620,33 @@ static NSString *TVStreamError(const std::string &error) {
     [self updateStreamStats:now];
     if (_lastFrameAt > 0 && now - _lastFrameAt > 15) {
         [self stopPlaybackWithMessage:@"La imagen se ha interrumpido. Vuelve a conectar." dismiss:NO];
-    } else if (_lastFrameAt == 0 && now - _startedAt > 180) {
-        [self stopPlaybackWithMessage:@"No se ha recibido vídeo en el tiempo previsto." dismiss:NO];
+    } else if (_lastFrameAt == 0) {
+        const auto phase = _playback->phase.load();
+        if (phase != _lastPhase) { _lastPhase = phase; _phaseAt = now; }
+        NSString *status = nil;
+        switch (phase) {
+            case TVLaunchPhase::Checking: status = @"Comprobando acceso al juego…"; break;
+            case TVLaunchPhase::Regions: status = @"Preparando conexión y buscando servidor…"; break;
+            case TVLaunchPhase::Requesting: status = @"Solicitando una partida a Amazon…"; break;
+            case TVLaunchPhase::Queued: {
+                int position = _playback->queuePosition.load();
+                status = position > 0 ? [NSString stringWithFormat:@"En cola de Amazon · posición %d",position]
+                                      : @"Esperando un servidor de Amazon…";
+                break;
+            }
+            case TVLaunchPhase::Connecting: status = @"Conectando el vídeo y el sonido…"; break;
+        }
+        if (status && ![_playerStatus.text isEqualToString:status]) _playerStatus.text = status;
+        // El motor admite hasta 15 minutos de espera en la cola de Luna.
+        const bool waitingForServer = phase == TVLaunchPhase::Requesting || phase == TVLaunchPhase::Queued;
+        if ((!waitingForServer && now - _phaseAt > 180) || now - _startedAt > 18 * 60)
+            [self stopPlaybackWithMessage:@"No se ha recibido vídeo en el tiempo previsto." dismiss:NO];
     }
 }
 - (void)updateStreamStats:(CFTimeInterval)now {
     if (!_playback) return;
     BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:TVStatsKey];
-    _statsLabel.hidden = !enabled || _lastFrameAt == 0;
+    _statsLabel.hidden = !enabled || _lastFrameAt == 0 || _menuOpen;
     if (now - _statsAt < 1.0) return;
     const auto stats = _playback->stream.Stats();
     if (_statsAt > 0 && enabled) {
@@ -606,8 +654,9 @@ static NSString *TVStreamError(const std::string &error) {
         double fps = (_shownFrames - _statsFrames) / seconds;
         double mbps = (stats.received_bytes - _statsBytes) * 8.0 / seconds / 1000000.0;
         NSString *rtt = stats.transport_rtt_ms < 0 ? @"—" : [NSString stringWithFormat:@"%d ms",stats.transport_rtt_ms];
-        _statsLabel.text = [NSString stringWithFormat:@"  %d×%d · %.1f FPS · %.1f Mb/s · RTT %@\n  Unidades de vídeo descartadas: %llu  ",
-            _videoWidth,_videoHeight,fps,mbps,rtt,(unsigned long long)stats.video_units_dropped];
+        NSString *decoder = _playback->video.HardwareActive() ? @"HW" : @"SW";
+        _statsLabel.text = [NSString stringWithFormat:@"  %d×%d · %.1f FPS · %.1f Mb/s · RTT %@\n  Decodificador %@ · Vídeo descartado: %llu  ",
+            _videoWidth,_videoHeight,fps,mbps,rtt,decoder,(unsigned long long)stats.video_units_dropped];
     }
     _statsAt = now;
     _statsBytes = stats.received_bytes;
@@ -620,12 +669,22 @@ static NSString *TVStreamError(const std::string &error) {
     [self closePlayer];
 }
 - (void)audioInterrupted:(NSNotification *)note {
-    if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan)
-        [self stopPlaybackWithMessage:@"El sistema ha interrumpido el audio." dismiss:NO];
+    if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_playback && !self->_stopping)
+                [self stopPlaybackWithMessage:@"El sistema ha interrumpido el audio." dismiss:NO];
+        });
+    }
 }
 - (void)stopPlaybackWithMessage:(NSString *)message dismiss:(BOOL)dismiss {
     _dismissOnStop = _dismissOnStop || dismiss;
     if (_stopping) return;
+    if (!_playback && !_renderer && !_displayLink && !_audioActive && _started && dismiss) {
+        UIViewController *presenter = self.presentingViewController;
+        if (presenter.presentedViewController == self)
+            [presenter dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
     _stopping = YES;
     _menuOpen = NO;
     _menuBackdrop.hidden = YES;
@@ -667,7 +726,14 @@ static NSString *TVStreamError(const std::string &error) {
                 self->_exitButton.enabled = YES;
                 self->_playerStatus.text = message ?: @"Partida finalizada.";
                 [self setNeedsFocusUpdate];
-                if (self->_dismissOnStop) [self dismissViewControllerAnimated:YES completion:nil];
+                if (self->_dismissOnStop) {
+                    // Cerrar también cualquier diálogo de ajustes presentado por el jugador.
+                    UIViewController *presenter = self.presentingViewController;
+                    if (presenter.presentedViewController == self)
+                        [presenter dismissViewControllerAnimated:YES completion:nil];
+                } else if (self.presentedViewController) {
+                    [self dismissViewControllerAnimated:YES completion:nil];
+                }
             });
         }
     });
@@ -1273,7 +1339,7 @@ static NSString *TVStreamError(const std::string &error) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.9 · Cliente no oficial"
+        [self label:@"LunaTV v1.0 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];

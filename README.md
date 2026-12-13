@@ -1,3 +1,68 @@
+# LunaTV — Amazon Luna para Apple TV
+
+**Cliente nativo no oficial de Amazon Luna para tvOS**, basado en el proyecto de código abierto [LunaONE](https://github.com/kazar-root/LunaONE) de KazaR-RooT y su motor derivado de LunaNX.
+
+[![Build](https://github.com/jarturo169/LunaTV/actions/workflows/build-tvos.yml/badge.svg)](https://github.com/jarturo169/LunaTV/actions/workflows/build-tvos.yml)
+[![Version](https://img.shields.io/badge/version-1.0%20RC1-7c4dff)](https://github.com/jarturo169/LunaTV/actions/runs/49098555577)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+
+> **Estado: primera versión candidata probada en hardware real (13 de diciembre de 2026).** LunaTV no está afiliada a Amazon ni a Apple. Requiere una cuenta propia de Amazon y acceso a los juegos correspondientes. No es una aplicación oficial ni está publicada en la App Store.
+
+Native, unofficial Amazon Luna client for Apple TV. The first release candidate has successfully streamed a game on a first-generation Apple TV 4K. Other Apple TV models and long gameplay sessions are not yet validated.
+
+## Funcionalidades de tvOS
+
+- Vinculación de cuenta de Amazon mediante QR y almacenamiento de sesión en el llavero.
+- Catálogo nativo, carátulas, búsqueda y fichas de juegos.
+- Streaming WebRTC directo desde Amazon Luna, sin ordenador intermediario.
+- Vídeo H.264 mediante VideoToolbox y renderizado Metal; audio Opus.
+- Mandos compatibles con GameController (Xbox, PlayStation y otros mandos con perfil extendido).
+- Menú local de partida (L3 + R3 + RB/R1), ajustes de calidad y estadísticas.
+- Perfiles de 720p/1080p y 30/60 FPS, con límites de bitrate entre 5 y 25 Mb/s. La calidad efectiva depende del servicio y la red.
+
+## Descarga e instalación
+
+1. Accede a la [compilación #13 de LunaTV v1.0 RC1](https://github.com/jarturo169/LunaTV/actions/runs/49098555577).
+2. Descarga el artefacto `LunaTV-v1.0-rc1` (requiere iniciar sesión en GitHub y que el artefacto siga disponible).
+3. Extrae `LunaTV.ipa`.
+4. Firma e instala el IPA con una herramienta compatible con tvOS, por ejemplo ATVLoadly. La compilación de GitHub no está firmada. Las limitaciones de firma de Apple siguen aplicándose.
+
+Identificador: `com.jarturo169.lunatv`. Compilación ARM64, objetivo mínimo tvOS 17.0; este mínimo no implica que todas las versiones y modelos hayan sido probados.
+
+Para compilar desde el código fuente, ejecuta [LunaTV Build](https://github.com/jarturo169/LunaTV/actions/workflows/build-tvos.yml) mediante **Run workflow** en la rama deseada. El workflow utiliza CMake, Xcode y un runner macOS, y genera el IPA sin firmar.
+
+## Pruebas reales de v1.0 RC1
+
+Dispositivo: Apple TV 4K de primera generación.
+
+| Funcionalidad | Resultado |
+| --- | --- |
+| Instalación, acceso a Amazon, catálogo, carátulas y búsqueda | Verificados |
+| Navegación con mando | Verificada |
+| Inicio de videojuego y vídeo | Verificados |
+| Sonido por el televisor | Verificado |
+| Controles durante el juego | Funcionan en la primera prueba; validación exhaustiva pendiente |
+| Indicador de estadísticas | Verificado |
+| HomePod / AirPlay | El sonido sale por el televisor en la primera prueba; pendiente de diagnóstico |
+| Rendimiento sostenido y cierre de partida | Pendiente de pruebas |
+
+Una captura durante una cinemática mostró 1920 × 1080, 24,9 FPS, 3,8 Mb/s, RTT de 48 ms y 0 unidades de vídeo descartadas. Son mediciones puntuales, no un benchmark. El indicador SW no permite distinguir todavía entre decodificación por software y una consulta de aceleración no disponible.
+
+## Próximas mejoras (v1.1)
+
+- Diagnosticar y corregir, si procede, el enrutamiento hacia HomePod, comprobando también la latencia.
+- Verificar aceleración de vídeo por hardware y mejorar su indicador de estado.
+- Medir fluidez, FPS y latencia durante partidas reales prolongadas.
+- Validar reconexiones, cierre de partidas y otros modelos de Apple TV.
+
+## Créditos y licencia
+
+LunaTV adapta LunaONE a tvOS. El motor y los componentes originales pertenecen a sus respectivos autores y conservan sus avisos y licencias. Consulta [LunaONE](https://github.com/kazar-root/LunaONE), [LunaNX](https://github.com/kazar-root/LunaNX) y [LICENSE](LICENSE). Las instrucciones, enlaces de descarga y capturas que aparecen a continuación pertenecen al proyecto original, no a LunaTV.
+
+---
+
+## Documentación original de LunaONE (upstream)
+
 <p align="center">
   <img width="300" alt="LunaONE logo" src="https://github.com/user-attachments/assets/c54bcb07-319d-4e4b-92c6-7f68e4453d3c" />
 </p>

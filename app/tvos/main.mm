@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include "core/app_paths.hpp"
+#include "core/playback_preferences.hpp"
 
 using namespace lunanx::luna;
 
@@ -171,6 +172,65 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
     return label;
 }
 
+// Preferencias pequeñas y no sensibles: sobreviven a la limpieza de Caches.
+// El motor original recibe una copia en su fichero de preferencias al arrancar.
+static NSString *const TVHeightKey = @"LunaTV.video.height";
+static NSString *const TVFpsKey = @"LunaTV.video.fps";
+static NSString *const TVMbpsKey = @"LunaTV.video.mbps";
+static NSString *const TVStatsKey = @"LunaTV.video.stats";
+
+static int TVChoice(NSString *key, int fallback, NSArray<NSNumber *> *allowed) {
+    NSInteger value = [NSUserDefaults.standardUserDefaults integerForKey:key];
+    return [allowed containsObject:@(value)] ? static_cast<int>(value) : fallback;
+}
+
+static lunanx::PlaybackPreferences TVPreferences() {
+    lunanx::PlaybackPreferences prefs;
+    prefs.height = TVChoice(TVHeightKey, 1080, @[@720,@1080]);
+    prefs.fps = TVChoice(TVFpsKey, 60, @[@30,@60]);
+    prefs.mbps = TVChoice(TVMbpsKey, 20, @[@5,@10,@15,@20,@25]);
+    prefs.automatic = false;
+    prefs.profile = lunanx::QualityProfile::None;
+    prefs.priority = lunanx::PlaybackPriority::Automatic;
+    prefs.virtual_keyboard = false; // Aún no dibujamos el teclado del motor en tvOS.
+    return prefs;
+}
+
+static NSString *TVQualityLabel(const lunanx::PlaybackPreferences &prefs) {
+    return [NSString stringWithFormat:@"%dp · %d FPS · máx. %d Mb/s", prefs.height, prefs.fps, prefs.mbps];
+}
+
+static void TVShowSettings(UIViewController *presenter) {
+    const auto prefs = TVPreferences();
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Ajustes de streaming"
+        message:[NSString stringWithFormat:@"%@\nLos cambios se aplican a la próxima partida. Amazon puede negociar una calidad inferior.", TVQualityLabel(prefs)]
+        preferredStyle:UIAlertControllerStyleAlert];
+    // Presets explícitos: resolución, FPS y techo de bitrate.
+    struct Preset { NSString * __unsafe_unretained name; int height; int fps; int mbps; };
+    const Preset presets[] = {
+        {@"Ahorro · 720p / 30 FPS / 5 Mb/s",720,30,5},
+        {@"Equilibrado · 720p / 60 FPS / 10 Mb/s",720,60,10},
+        {@"1080p / 30 FPS / 10 Mb/s",1080,30,10},
+        {@"Alta · 1080p / 60 FPS / 20 Mb/s",1080,60,20},
+        {@"Máxima · 1080p / 60 FPS / 25 Mb/s",1080,60,25}
+    };
+    for (const auto &preset : presets) {
+        const int height = preset.height, fps = preset.fps, mbps = preset.mbps;
+        NSString *label = preset.name;
+        if (height == prefs.height && fps == prefs.fps && mbps == prefs.mbps)
+            label = [label stringByAppendingString:@" ✓"];
+        [alert addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+                [defaults setInteger:height forKey:TVHeightKey];
+                [defaults setInteger:fps forKey:TVFpsKey];
+                [defaults setInteger:mbps forKey:TVMbpsKey];
+            }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
 // Reproductor nativo de tvOS. El cliente vive tanto como la sesión.
 namespace {
 struct TVPlayback {
@@ -266,6 +326,20 @@ static NSString *TVStreamError(const std::string &error) {
     CFTimeInterval _lastFrameAt;
     GCController *_gamepad;
     BOOL _capturingGamepad;
+    BOOL _menuOpen;
+    BOOL _waitForNeutral;
+    UIButton *_resumeButton;
+    UIButton *_statsButton;
+    UIStackView *_gameMenu;
+    UIView *_menuBackdrop;
+    UILabel *_statsLabel;
+    lunanx::PlaybackPreferences _requestedPrefs;
+    CFTimeInterval _statsAt;
+    std::uint64_t _statsBytes;
+    std::uint64_t _shownFrames;
+    std::uint64_t _statsFrames;
+    int _videoWidth;
+    int _videoHeight;
 }
 - (instancetype)initWithClient:(const std::shared_ptr<LunaClient> &)client game:(const Game &)game {
     self = [super initWithNibName:nil bundle:nil];
@@ -304,11 +378,96 @@ static NSString *TVStreamError(const std::string &error) {
         [_exitButton.widthAnchor constraintEqualToConstant:480],
         [_exitButton.heightAnchor constraintEqualToConstant:88]
     ]];
-    UITapGestureRecognizer *back = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closePlayer)];
+    _menuBackdrop = [[UIView alloc] init];
+    _menuBackdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.80];
+    _menuBackdrop.translatesAutoresizingMaskIntoConstraints = NO;
+    _menuBackdrop.hidden = YES;
+    [self.view addSubview:_menuBackdrop];
+    UILabel *menuTitle = CatalogLabel(@"Menú de partida", 52, YES);
+    menuTitle.textAlignment = NSTextAlignmentCenter;
+    UILabel *menuNote = CatalogLabel(@"La partida sigue activa en Amazon.\nLos ajustes de calidad se aplican a la próxima partida.", 25, NO);
+    menuNote.textAlignment = NSTextAlignmentCenter;
+    _resumeButton = [self gameMenuButton:@"Continuar partida" action:@selector(resumeGame)];
+    _statsButton = [self gameMenuButton:@"Mostrar / ocultar estadísticas" action:@selector(toggleStats)];
+    UIButton *settings = [self gameMenuButton:@"Ajustes de calidad" action:@selector(openGameSettings)];
+    UIButton *leave = [self gameMenuButton:@"Finalizar partida" action:@selector(closePlayer)];
+    _gameMenu = [[UIStackView alloc] initWithArrangedSubviews:@[menuTitle,menuNote,_resumeButton,_statsButton,settings,leave]];
+    _gameMenu.axis = UILayoutConstraintAxisVertical;
+    _gameMenu.alignment = UIStackViewAlignmentFill;
+    _gameMenu.spacing = 22;
+    _gameMenu.translatesAutoresizingMaskIntoConstraints = NO;
+    [_menuBackdrop addSubview:_gameMenu];
+    [NSLayoutConstraint activateConstraints:@[
+        [_menuBackdrop.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_menuBackdrop.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_menuBackdrop.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_menuBackdrop.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_gameMenu.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [_gameMenu.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [_gameMenu.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-100],
+        [_gameMenu.widthAnchor constraintEqualToConstant:750]
+    ]];
+    _statsLabel = CatalogLabel(@"", 24, NO);
+    _statsLabel.font = [UIFont monospacedDigitSystemFontOfSize:24 weight:UIFontWeightMedium];
+    _statsLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+    _statsLabel.textAlignment = NSTextAlignmentCenter;
+    _statsLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _statsLabel.hidden = YES;
+    [self.view addSubview:_statsLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [_statsLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [_statsLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
+        [_statsLabel.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24]
+    ]];
+    UITapGestureRecognizer *back = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(gameBackPressed)];
     back.allowedPressTypes = @[@(UIPressTypeMenu)];
     [self.view addGestureRecognizer:back];
 }
+- (UIButton *)gameMenuButton:(NSString *)title action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+    cfg.title = title;
+    button.configuration = cfg;
+    [button addTarget:self action:action forControlEvents:UIControlEventPrimaryActionTriggered];
+    [button.heightAnchor constraintEqualToConstant:74].active = YES;
+    return button;
+}
+- (void)gameBackPressed {
+    if (_menuOpen) {
+        [self resumeGame];
+    } else if (_playback && !_stopping && _lastFrameAt > 0) {
+        [self showGameMenu];
+    } else {
+        [self closePlayer];
+    }
+}
+- (void)showGameMenu {
+    if (!_playback || _stopping || _menuOpen) return;
+    _menuOpen = YES;
+    _playback->stream.SetGamepad(lunanx::input::GamepadState{});
+    [self setGamepadCapture:NO];
+    _menuBackdrop.hidden = NO;
+    [self setNeedsFocusUpdate];
+    [self updateFocusIfNeeded];
+}
+- (void)resumeGame {
+    if (!_menuOpen || _stopping) return;
+    _menuOpen = NO;
+    _waitForNeutral = YES;
+    _menuBackdrop.hidden = YES;
+    [self setGamepadCapture:TVActiveGamepad(_gamepad) != nil];
+}
+- (void)toggleStats {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    BOOL enabled = ![defaults boolForKey:TVStatsKey];
+    [defaults setBool:enabled forKey:TVStatsKey];
+    _statsLabel.hidden = !enabled;
+}
+- (void)openGameSettings {
+    TVShowSettings(self);
+}
 - (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments {
+    if (_menuOpen) return @[_resumeButton];
     if (_panel && !_panel.hidden) return @[_exitButton];
     return [super preferredFocusEnvironments];
 }
@@ -328,6 +487,9 @@ static NSString *TVStreamError(const std::string &error) {
     _started = YES;
     try {
         PrepareTVStorage();
+        _requestedPrefs = TVPreferences();
+        if (!lunanx::SavePlaybackPreferences(_requestedPrefs))
+            throw std::runtime_error("playback preferences unavailable");
         _renderer = lunaone::apple::MetalVideoRenderer::Create({0.0f, 0.0f, false});
         if (!_renderer) throw std::runtime_error("Metal unavailable");
         [self.view.layer insertSublayer:_renderer->Layer() atIndex:0];
@@ -345,7 +507,7 @@ static NSString *TVStreamError(const std::string &error) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(enteredBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioInterrupted:) name:AVAudioSessionInterruptionNotification object:audioSession];
         _playback = std::make_shared<TVPlayback>(_playerClient, _game);
-        _playerStatus.text = @"Conectando con Amazon Luna… Pulsa Atrás para salir.";
+        _playerStatus.text = @"Conectando con Amazon Luna… Pulsa Atrás para cancelar.";
         _startedAt = CACurrentMediaTime();
         _playback->stream.Start();
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame:)];
@@ -353,7 +515,9 @@ static NSString *TVStreamError(const std::string &error) {
         [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     } catch (const std::exception &error) {
         NSString *message = std::string(error.what()) == "Metal unavailable"
-            ? @"No se pudo iniciar el renderizador Metal." : TVStreamError(error.what());
+            ? @"No se pudo iniciar el renderizador Metal."
+            : std::string(error.what()) == "playback preferences unavailable"
+                ? @"No se pudieron guardar los ajustes de reproducción." : TVStreamError(error.what());
         [self stopPlaybackWithMessage:message dismiss:NO];
     } catch (...) {
         [self stopPlaybackWithMessage:@"Error al preparar el reproductor." dismiss:NO];
@@ -377,14 +541,25 @@ static NSString *TVStreamError(const std::string &error) {
         _gamepad = controller;
         _playback->stream.SetControllerConnected(controller != nil);
     }
+    if (_menuOpen) {
+        [self setGamepadCapture:NO];
+        return YES;
+    }
     [self setGamepadCapture:controller != nil];
-    if (!controller) return YES;
+    if (!controller) { _waitForNeutral = NO; return YES; }
     const auto state = TVReadGamepad(controller.extendedGamepad);
-    // L3 + R3 + RB/R1 sale de la partida; no se envía la combinación al juego.
+    // Evita que el botón usado para continuar llegue al juego todavía pulsado.
+    if (_waitForNeutral) {
+        if (state.buttons == 0 && state.left_trigger < 16 && state.right_trigger < 16 &&
+            std::abs((int)state.left_x) < 4000 && std::abs((int)state.left_y) < 4000 &&
+            std::abs((int)state.right_x) < 4000 && std::abs((int)state.right_y) < 4000)
+            _waitForNeutral = NO;
+        return YES;
+    }
+    // L3 + R3 + RB/R1 abre el menú local.
     if (lunanx::input::ExitStreamChord(state)) {
-        _playback->stream.SetGamepad(lunanx::input::GamepadState{});
-        [self closePlayer];
-        return NO;
+        [self showGameMenu];
+        return YES;
     }
     _playback->stream.SetGamepad(state);
     return YES;
@@ -397,9 +572,12 @@ static NSString *TVStreamError(const std::string &error) {
         return;
     }
     if (CVImageBufferRef image = _playback->video.TakeFrame()) {
+        _videoWidth = static_cast<int>(CVPixelBufferGetWidth(image));
+        _videoHeight = static_cast<int>(CVPixelBufferGetHeight(image));
         bool rendered = _renderer && _renderer->Render(image);
         CFRelease(image);
         if (rendered) {
+            ++_shownFrames;
             _renderFailures = 0;
             _lastFrameAt = CACurrentMediaTime();
             _panel.hidden = YES;
@@ -410,11 +588,30 @@ static NSString *TVStreamError(const std::string &error) {
     }
     if (![self updateGamepad]) return;
     const CFTimeInterval now = CACurrentMediaTime();
+    [self updateStreamStats:now];
     if (_lastFrameAt > 0 && now - _lastFrameAt > 15) {
         [self stopPlaybackWithMessage:@"La imagen se ha interrumpido. Vuelve a conectar." dismiss:NO];
     } else if (_lastFrameAt == 0 && now - _startedAt > 180) {
         [self stopPlaybackWithMessage:@"No se ha recibido vídeo en el tiempo previsto." dismiss:NO];
     }
+}
+- (void)updateStreamStats:(CFTimeInterval)now {
+    if (!_playback) return;
+    BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:TVStatsKey];
+    _statsLabel.hidden = !enabled || _lastFrameAt == 0;
+    if (now - _statsAt < 1.0) return;
+    const auto stats = _playback->stream.Stats();
+    if (_statsAt > 0 && enabled) {
+        double seconds = now - _statsAt;
+        double fps = (_shownFrames - _statsFrames) / seconds;
+        double mbps = (stats.received_bytes - _statsBytes) * 8.0 / seconds / 1000000.0;
+        NSString *rtt = stats.transport_rtt_ms < 0 ? @"—" : [NSString stringWithFormat:@"%d ms",stats.transport_rtt_ms];
+        _statsLabel.text = [NSString stringWithFormat:@"  %d×%d · %.1f FPS · %.1f Mb/s · RTT %@\n  Unidades de vídeo descartadas: %llu  ",
+            _videoWidth,_videoHeight,fps,mbps,rtt,(unsigned long long)stats.video_units_dropped];
+    }
+    _statsAt = now;
+    _statsBytes = stats.received_bytes;
+    _statsFrames = _shownFrames;
 }
 - (void)closePlayer {
     [self stopPlaybackWithMessage:nil dismiss:YES];
@@ -430,6 +627,9 @@ static NSString *TVStreamError(const std::string &error) {
     _dismissOnStop = _dismissOnStop || dismiss;
     if (_stopping) return;
     _stopping = YES;
+    _menuOpen = NO;
+    _menuBackdrop.hidden = YES;
+    _statsLabel.hidden = YES;
     [self setGamepadCapture:NO];
     if (_playback) {
         _playback->stream.SetGamepad(lunanx::input::GamepadState{});
@@ -618,7 +818,8 @@ static NSString *TVStreamError(const std::string &error) {
     UILabel *title = CatalogLabel(@"LunaTV  ·  Biblioteca",52,YES);
     self.backButton = [self button:@"Volver" action:@selector(closeCatalog)];
     self.reloadButton = [self button:@"Actualizar" action:@selector(loadCatalog)];
-    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[title,self.reloadButton,self.backButton]];
+    UIButton *settingsButton = [self button:@"Ajustes" action:@selector(openCatalogSettings)];
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[title,settingsButton,self.reloadButton,self.backButton]];
     bar.axis = UILayoutConstraintAxisHorizontal;
     bar.alignment = UIStackViewAlignmentCenter;
     bar.spacing = 30;
@@ -670,6 +871,7 @@ static NSString *TVStreamError(const std::string &error) {
     ]];
     [self loadCatalog];
 }
+- (void)openCatalogSettings { TVShowSettings(self); }
 - (NSString *)searchQuery {
     return [(self.searchField.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
@@ -1071,7 +1273,7 @@ static NSString *TVStreamError(const std::string &error) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.8 · Cliente no oficial"
+        [self label:@"LunaTV v0.9 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];

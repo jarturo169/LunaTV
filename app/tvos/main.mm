@@ -246,12 +246,18 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
 }
 @end
 
-@interface LunaCatalogController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+@interface LunaCatalogController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UITextFieldDelegate>
 - (instancetype)initWithRegistration:(const DeviceRegistration &)registration;
 @property(nonatomic,strong) UICollectionView *collection;
 @property(nonatomic,strong) UILabel *status;
 @property(nonatomic,strong) UIButton *reloadButton;
 @property(nonatomic,strong) UIButton *backButton;
+@property(nonatomic,strong) UIButton *clearSearchButton;
+@property(nonatomic,strong) UITextField *searchField;
+@property(nonatomic,copy) NSString *planLabel;
+- (void)applySearch;
+- (void)updateCatalogStatus;
+- (void)updateCatalogControls;
 @property(nonatomic,strong) NSCache<NSString *,UIImage *> *imageCache;
 @property(nonatomic,strong) NSURLSession *artSession;
 @end
@@ -259,6 +265,7 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
 @implementation LunaCatalogController {
     DeviceRegistration _catalogRegistration;
     std::shared_ptr<LunaClient> _client;
+    std::vector<Shelf> _allShelves;
     std::vector<Shelf> _shelves;
     BOOL _loading;
     BOOL _detailLoading;
@@ -298,6 +305,20 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
     bar.alignment = UIStackViewAlignmentCenter;
     bar.spacing = 30;
     [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    self.searchField = [[UITextField alloc] init];
+    self.searchField.placeholder = @"Buscar videojuegos por título";
+    self.searchField.font = [UIFont systemFontOfSize:32];
+    self.searchField.borderStyle = UITextBorderStyleRoundedRect;
+    self.searchField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.searchField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.searchField.returnKeyType = UIReturnKeySearch;
+    self.searchField.delegate = self;
+    [self.searchField addTarget:self action:@selector(searchChanged:) forControlEvents:UIControlEventEditingChanged];
+    self.clearSearchButton = [self button:@"Borrar búsqueda" action:@selector(clearSearch)];
+    UIStackView *searchBar = [[UIStackView alloc] initWithArrangedSubviews:@[self.searchField,self.clearSearchButton]];
+    searchBar.axis = UILayoutConstraintAxisHorizontal;
+    searchBar.alignment = UIStackViewAlignmentCenter;
+    searchBar.spacing = 28;
     self.status = CatalogLabel(@"Conectando con Amazon Luna…",27,NO);
     self.status.textColor = UIColor.lightGrayColor;
     UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
@@ -313,7 +334,7 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
     self.collection.remembersLastFocusedIndexPath = YES;
     [self.collection registerClass:LunaGameCell.class forCellWithReuseIdentifier:@"game"];
     [self.collection registerClass:LunaShelfHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"shelf"];
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[bar,self.status,self.collection]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[bar,searchBar,self.status,self.collection]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 20;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -325,9 +346,63 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
         [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
         [self.backButton.widthAnchor constraintEqualToConstant:210],
-        [self.reloadButton.widthAnchor constraintEqualToConstant:250]
+        [self.reloadButton.widthAnchor constraintEqualToConstant:250],
+        [self.searchField.heightAnchor constraintEqualToConstant:76],
+        [self.clearSearchButton.widthAnchor constraintEqualToConstant:300]
     ]];
     [self loadCatalog];
+}
+- (NSString *)searchQuery {
+    return [(self.searchField.text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+- (void)updateCatalogControls {
+    BOOL ready = !_loading && !_detailLoading && !_closed;
+    self.reloadButton.enabled = ready;
+    self.searchField.enabled = ready && _client != nullptr;
+    self.clearSearchButton.enabled = self.searchField.enabled && [self searchQuery].length > 0;
+}
+- (void)updateCatalogStatus {
+    NSUInteger count = 0;
+    for (const auto &s : _shelves) count += s.games.size();
+    NSString *query = [self searchQuery];
+    self.status.textColor = UIColor.lightGrayColor;
+    if (query.length) {
+        self.status.text = count ? [NSString stringWithFormat:@"%lu fichas coinciden con la búsqueda", (unsigned long)count] : @"No se encontraron juegos. Prueba otro título.";
+    } else {
+        self.status.text = count ? [NSString stringWithFormat:@"%lu fichas mostradas%@", (unsigned long)count, self.planLabel.length ? [@" · " stringByAppendingString:self.planLabel] : @""] : @"Amazon no ha devuelto juegos en la biblioteca.";
+    }
+}
+- (void)applySearch {
+    if (_closed || _loading || _detailLoading || !_client) return;
+    NSString *query = [self searchQuery];
+    _shelves = _allShelves;
+    if (query.length) {
+        for (auto &shelf : _shelves) {
+            auto &games = shelf.games;
+            games.erase(std::remove_if(games.begin(), games.end(),
+                [query](const Game &game) {
+                    return [Text(game.title) rangeOfString:query options:(NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch)].location == NSNotFound;
+                }), games.end());
+        }
+        _shelves.erase(std::remove_if(_shelves.begin(), _shelves.end(),
+            [](const Shelf &s){ return s.games.empty(); }), _shelves.end());
+    }
+    [self.collection reloadData];
+    [self.collection setContentOffset:CGPointZero animated:NO];
+    [self updateCatalogStatus];
+    [self updateCatalogControls];
+    [self setNeedsFocusUpdate];
+}
+- (void)searchChanged:(UITextField *)field { [self applySearch]; }
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    [self applySearch];
+    return YES;
+}
+- (void)textFieldDidEndEditing:(UITextField *)textField { [self applySearch]; }
+- (void)clearSearch {
+    self.searchField.text = @"";
+    [self applySearch];
 }
 - (void)closeCatalog {
     _closed = YES;
@@ -344,7 +419,7 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
 - (void)loadCatalog {
     if (_loading || _detailLoading || _closed) return;
     _loading = YES;
-    self.reloadButton.enabled = NO;
+    [self updateCatalogControls];
     self.status.textColor = UIColor.lightGrayColor;
     self.status.text = @"Conectando con Amazon Luna…";
     auto registration = std::make_shared<DeviceRegistration>(_catalogRegistration);
@@ -375,21 +450,16 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self->_closed) return;
                 self->_loading = NO;
-                self.reloadButton.enabled = YES;
                 if (failure) {
+                    [self updateCatalogControls];
                     self.status.text = failure;
                     self.status.textColor = UIColor.systemOrangeColor;
                     return;
                 }
                 self->_client = client;
-                self->_shelves = std::move(*shelves);
-                NSUInteger count = 0;
-                for (const auto &s : self->_shelves) count += s.games.size();
-                NSString *plan = Text(client->PlanLabel());
-                self.status.text = count ? [NSString stringWithFormat:@"%lu fichas mostradas%@",(unsigned long)count,
-                    plan.length ? [@" · " stringByAppendingString:plan] : @""] : @"Amazon no ha devuelto juegos en la biblioteca.";
-                [self.collection reloadData];
-                [self setNeedsFocusUpdate];
+                self->_allShelves = std::move(*shelves);
+                self.planLabel = Text(client->PlanLabel());
+                [self applySearch];
             });
         }
     });
@@ -443,7 +513,7 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     if (_loading || _detailLoading || !_client || _closed) return;
     _detailLoading = YES;
-    self.reloadButton.enabled = NO;
+    [self updateCatalogControls];
     auto game = std::make_shared<Game>(_shelves[(size_t)indexPath.section].games[(size_t)indexPath.item]);
     auto client = _client;
     self.status.text = @"Cargando ficha del juego…";
@@ -454,8 +524,8 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_closed) return;
             self->_detailLoading = NO;
-            self.reloadButton.enabled = YES;
-            self.status.text = @"Selecciona un videojuego";
+            [self updateCatalogControls];
+            [self updateCatalogStatus];
             NSMutableArray<NSString *> *parts = [NSMutableArray array];
             if (!complete) [parts addObject:@"No se pudo descargar la ficha completa."];
             if (!game->description.empty()) [parts addObject:Text(game->description)];
@@ -666,7 +736,7 @@ static UILabel *CatalogLabel(NSString *text, CGFloat size, BOOL bold) {
     [self.view addSubview:stack];
 
     UILabel *footer =
-        [self label:@"LunaTV v0.4 · Cliente no oficial"
+        [self label:@"LunaTV v0.5 · Cliente no oficial"
                size:24
                bold:NO
               color:UIColor.lightGrayColor];

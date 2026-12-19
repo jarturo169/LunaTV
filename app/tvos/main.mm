@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include "core/app_paths.hpp"
 #include "core/playback_preferences.hpp"
+#include "stream/frame_smoothing_policy.hpp"
 
 using namespace lunanx::luna;
 
@@ -179,6 +180,7 @@ static NSString *const TVFpsKey = @"LunaTV.video.fps";
 static NSString *const TVMbpsKey = @"LunaTV.video.mbps";
 static NSString *const TVStatsKey = @"LunaTV.video.stats";
 static NSString *const TVRenderKey = @"LunaTV.video.render";
+static NSString *const TVSmoothingKey = @"LunaTV.video.smoothing";
 
 static int TVChoice(NSString *key, int fallback, NSArray<NSNumber *> *allowed) {
     NSInteger value = [NSUserDefaults.standardUserDefaults integerForKey:key];
@@ -192,7 +194,11 @@ static lunanx::PlaybackPreferences TVPreferences() {
     prefs.mbps = TVChoice(TVMbpsKey, 20, @[@5,@10,@15,@20,@25]);
     prefs.automatic = false;
     prefs.profile = lunanx::QualityProfile::None;
-    prefs.priority = lunanx::PlaybackPriority::Automatic;
+    // These are explicit opt-in presets; the existing 20 Mb/s mode stays automatic.
+    prefs.priority = prefs.height == 1080 && prefs.fps == 60 && prefs.mbps == 10
+        ? lunanx::PlaybackPriority::Stable
+        : prefs.height == 1080 && prefs.fps == 60 && prefs.mbps == 25
+            ? lunanx::PlaybackPriority::Maximum : lunanx::PlaybackPriority::Automatic;
     prefs.virtual_keyboard = false; // Aún no dibujamos el teclado del motor en tvOS.
     return prefs;
 }
@@ -202,15 +208,16 @@ static NSString *TVQualityLabel(const lunanx::PlaybackPreferences &prefs) {
 }
 
 // Local GPU rendering is independent of the quality negotiated with Amazon.
-enum class TVRenderMode { Performance = 1, Native = 2, Sharper = 3 };
+enum class TVRenderMode { Performance = 1, Native = 2, Sharper = 3, MaximumPerformance = 4 };
 static TVRenderMode TVRenderPreference() {
-    return static_cast<TVRenderMode>(TVChoice(TVRenderKey, 1, @[@1,@2,@3]));
+    return static_cast<TVRenderMode>(TVChoice(TVRenderKey, 1, @[@1,@2,@3,@4]));
 }
 static NSString *TVRenderLabel(TVRenderMode mode) {
     switch (mode) {
         case TVRenderMode::Performance: return @"Rendimiento (máx. 1080p)";
         case TVRenderMode::Native: return @"Resolución nativa";
         case TVRenderMode::Sharper: return @"Nitidez (máx. 1080p)";
+        case TVRenderMode::MaximumPerformance: return @"Máximo rendimiento (máx. 720p)";
     }
     return @"Rendimiento";
 }
@@ -228,8 +235,9 @@ static void TVShowSettings(UIViewController *presenter, void (^didChange)(void) 
         {@"Ahorro · 720p / 30 FPS / 5 Mb/s",720,30,5},
         {@"Equilibrado · 720p / 60 FPS / 10 Mb/s",720,60,10},
         {@"1080p / 30 FPS / 10 Mb/s",1080,30,10},
+        {@"Fluidez · 1080p / 60 FPS / 10 Mb/s",1080,60,10},
         {@"Alta · 1080p / 60 FPS / 20 Mb/s",1080,60,20},
-        {@"Máxima · 1080p / 60 FPS / 25 Mb/s",1080,60,25}
+        {@"Máxima calidad · 1080p / 60 FPS / 25 Mb/s",1080,60,25}
     };
     for (const auto &preset : presets) {
         const int height = preset.height, fps = preset.fps, mbps = preset.mbps;
@@ -252,6 +260,28 @@ static void TVShowSettings(UIViewController *presenter, void (^didChange)(void) 
 // Reproductor nativo de tvOS. El cliente vive tanto como la sesión.
 namespace {
 enum class TVLaunchPhase { Checking, Regions, Requesting, Queued, Connecting };
+// At most one retained original (only while the optional effect is enabled).
+// Its pending flag means a synthetic picture was submitted first; show the
+// original on the next free tick, unless a newer real picture is available.
+struct TVFrameHistory {
+    TVFrameHistory() = default;
+    TVFrameHistory(const TVFrameHistory&) = delete;
+    TVFrameHistory& operator=(const TVFrameHistory&) = delete;
+    CVPixelBufferRef previous = nullptr;
+    bool pending = false;
+    ~TVFrameHistory() { Reset(); }
+    void Reset() {
+        if (previous) CVPixelBufferRelease(previous);
+        previous = nullptr;
+        pending = false;
+    }
+    void Remember(CVPixelBufferRef image, bool synthetic) {
+        CVPixelBufferRetain(image);
+        Reset();
+        previous = image;
+        pending = synthetic;
+    }
+};
 struct TVPlayback {
     std::atomic<TVLaunchPhase> phase {TVLaunchPhase::Checking};
     std::atomic<int> queuePosition {0};
@@ -378,6 +408,7 @@ static NSString *TVStreamError(const std::string &error) {
     UIButton *_statsButton;
     UIButton *_qualityButton;
     UIButton *_renderButton;
+    UIButton *_smoothingButton;
     UILabel *_menuNote;
     UIStackView *_gameMenu;
     UIView *_menuBackdrop;
@@ -390,8 +421,14 @@ static NSString *TVStreamError(const std::string &error) {
     std::uint64_t _statsReceived;
     std::uint64_t _statsDecoded;
     std::uint64_t _statsPresented;
+    std::uint64_t _statsInterpolated;
     std::uint64_t _statsTicks;
     std::uint64_t _displayTicks;
+    std::uint64_t _gpuBusyTicks;
+    std::uint64_t _statsGpuBusyTicks;
+    bool _smoothingEnabled;
+    TVFrameHistory _frameHistory;
+    lunanx::video::FrameSmoothingPolicy _smoothingPolicy;
     double _renderSubmitMs;
     double _renderSubmitPeakMs;
     std::uint64_t _renderSamples;
@@ -448,12 +485,14 @@ static NSString *TVStreamError(const std::string &error) {
     _statsButton = [self gameMenuButton:@"Estadísticas" action:@selector(toggleStats)];
     _qualityButton = [self gameMenuButton:@"Ajustes de calidad" action:@selector(openGameSettings)];
     _renderButton = [self gameMenuButton:@"Renderizado Metal" action:@selector(openRenderSettings)];
+    _smoothingEnabled = [NSUserDefaults.standardUserDefaults boolForKey:TVSmoothingKey];
+    _smoothingButton = [self gameMenuButton:@"Suavizado FPS" action:@selector(toggleFrameSmoothing)];
     UIButton *leave = [self gameMenuButton:@"Finalizar partida" action:@selector(closePlayer)];
-    _gameMenu = [[UIStackView alloc] initWithArrangedSubviews:@[menuTitle,_menuNote,_resumeButton,_statsButton,_qualityButton,_renderButton,leave]];
+    _gameMenu = [[UIStackView alloc] initWithArrangedSubviews:@[menuTitle,_menuNote,_resumeButton,_statsButton,_qualityButton,_renderButton,_smoothingButton,leave]];
     [self updateMenuState];
     _gameMenu.axis = UILayoutConstraintAxisVertical;
     _gameMenu.alignment = UIStackViewAlignmentFill;
-    _gameMenu.spacing = 22;
+    _gameMenu.spacing = 17;
     _gameMenu.translatesAutoresizingMaskIntoConstraints = NO;
     [_menuBackdrop addSubview:_gameMenu];
     [NSLayoutConstraint activateConstraints:@[
@@ -533,6 +572,15 @@ static NSString *TVStreamError(const std::string &error) {
     renderCfg.title = [NSString stringWithFormat:@"Metal: %@", TVRenderLabel(TVRenderPreference())];
     _renderButton.configuration = renderCfg;
     [_renderButton setNeedsUpdateConfiguration];
+    const bool available = !_renderer || _renderer->SupportsInterpolation();
+    _smoothingButton.enabled = available;
+    _smoothingButton.selected = available && _smoothingEnabled;
+    UIButtonConfiguration *smoothCfg = _smoothingButton.configuration;
+    smoothCfg.title = !available ? @"Suavizado FPS: no disponible" :
+        _smoothingEnabled ? @"Suavizado FPS: ACTIVADO ✓ (experimental)" :
+                            @"Suavizado FPS: DESACTIVADO (baja latencia)";
+    _smoothingButton.configuration = smoothCfg;
+    [_smoothingButton setNeedsUpdateConfiguration];
 }
 - (void)gameBackPressed {
     if (self.presentedViewController) return;
@@ -547,6 +595,8 @@ static NSString *TVStreamError(const std::string &error) {
 - (void)showGameMenu {
     if (!_playback || _stopping || _menuOpen) return;
     _menuOpen = YES;
+    _frameHistory.Reset();
+    _smoothingPolicy.Reset();
     _playback->stream.SetGamepad(lunanx::input::GamepadState{});
     [self setGamepadCapture:NO];
     _menuBackdrop.hidden = NO;
@@ -574,11 +624,38 @@ static NSString *TVStreamError(const std::string &error) {
     __weak LunaTVPlayerController *weakSelf = self;
     TVShowSettings(self, ^{ [weakSelf updateMenuState]; });
 }
+- (void)toggleFrameSmoothing {
+    if (!_renderer || !_renderer->SupportsInterpolation()) return;
+    if (_smoothingEnabled) {
+        _smoothingEnabled = false;
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:TVSmoothingKey];
+        _frameHistory.Reset();
+        _smoothingPolicy.Reset();
+        [self updateMenuState];
+        return;
+    }
+    // The effect can cost an extra refresh of latency and can produce ghosting.
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Suavizado FPS experimental"
+        message:@"Mezcla imágenes consecutivas para generar fotogramas intermedios cuando hay tiempo libre en la GPU. Puede añadir retraso o imágenes dobles; no aumenta los FPS reales de Amazon. Se pausa si falta rendimiento."
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak LunaTVPlayerController *weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Activar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        LunaTVPlayerController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_smoothingEnabled = true;
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:TVSmoothingKey];
+        strongSelf->_frameHistory.Reset();
+        strongSelf->_smoothingPolicy.Reset();
+        [strongSelf updateMenuState];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
 - (void)openRenderSettings {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Renderizado Metal"
-        message:@"El cambio es inmediato. Rendimiento limita el trabajo de la GPU a 1080p; Nitidez realza bordes al escalar. No modifica la resolución recibida de Amazon."
+        message:@"El cambio es inmediato. Máximo rendimiento limita el dibujo local a 720p; Rendimiento y Nitidez, a 1080p. Nativo usa la resolución de la pantalla. No modifica lo recibido de Amazon."
         preferredStyle:UIAlertControllerStyleAlert];
-    const TVRenderMode modes[] = {TVRenderMode::Performance, TVRenderMode::Native, TVRenderMode::Sharper};
+    const TVRenderMode modes[] = {TVRenderMode::MaximumPerformance, TVRenderMode::Performance, TVRenderMode::Native, TVRenderMode::Sharper};
     const auto active = TVRenderPreference();
     __weak LunaTVPlayerController *weakSelf = self;
     for (const auto mode : modes) {
@@ -596,10 +673,10 @@ static NSString *TVStreamError(const std::string &error) {
 - (void)applyRendererSettings {
     if (!_renderer) return;
     const auto mode = TVRenderPreference();
-    const CGSize bounds = self.view.bounds.size;
-    CGFloat scale = self.view.window ? self.view.window.screen.scale : 1.0;
-    if (mode != TVRenderMode::Native && bounds.width > 0 && bounds.height > 0)
-        scale = std::min(scale, std::min(CGFloat(1920) / bounds.width, CGFloat(1080) / bounds.height));
+    const CGFloat scale = self.view.window ? self.view.window.screen.scale : 1.0;
+    const CGSize maximum = mode == TVRenderMode::Native ? CGSizeZero :
+        mode == TVRenderMode::MaximumPerformance ? CGSizeMake(1280, 720) : CGSizeMake(1920, 1080);
+    _renderer->SetMaximumDrawableSize(maximum);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _renderer->Layer().frame = self.view.bounds;
@@ -627,6 +704,7 @@ static NSString *TVStreamError(const std::string &error) {
             throw std::runtime_error("playback preferences unavailable");
         _renderer = lunaone::apple::MetalVideoRenderer::Create({0.0f, TVSharpen(TVRenderPreference()), false});
         if (!_renderer) throw std::runtime_error("Metal unavailable");
+        [self updateMenuState];
         [self.view.layer insertSublayer:_renderer->Layer() atIndex:0];
         [self viewDidLayoutSubviews];
         NSError *audioError = nil;
@@ -711,24 +789,64 @@ static NSString *TVStreamError(const std::string &error) {
     }
     // Prioritize controller sampling before Metal can wait for a drawable.
     if (![self updateGamepad]) return;
-    if (CVImageBufferRef image = _playback->video.TakeFrame()) {
-        _videoWidth = static_cast<int>(CVPixelBufferGetWidth(image));
-        _videoHeight = static_cast<int>(CVPixelBufferGetHeight(image));
-        const auto submitStart = CACurrentMediaTime();
-        bool rendered = _renderer && _renderer->Render(image);
-        const double submitMs = (CACurrentMediaTime() - submitStart) * 1000.0;
-        _renderSubmitMs += submitMs;
-        _renderSubmitPeakMs = std::max(_renderSubmitPeakMs, submitMs);
-        ++_renderSamples;
-        CFRelease(image);
-        if (rendered) {
-            ++_shownFrames;
-            _renderFailures = 0;
-            _lastFrameAt = CACurrentMediaTime();
-            _panel.hidden = YES;
-        } else if (++_renderFailures >= 60) {
-            [self stopPlaybackWithMessage:@"Metal no ha podido mostrar el vídeo." dismiss:NO];
-            return;
+    const auto tick = CACurrentMediaTime();
+    const bool smoothing = _smoothingEnabled && !_menuOpen && _renderer && _renderer->SupportsInterpolation();
+    if (smoothing)
+        _smoothingPolicy.Tick(tick);
+    else if (_frameHistory.previous) {
+        _frameHistory.Reset();
+        _smoothingPolicy.Reset();
+    }
+
+    // Do not block the UI thread or accumulate GPU work behind a slow frame.
+    // The decoder keeps the latest picture until the renderer is ready.
+    if (_renderer && !_renderer->CanRenderNow()) {
+        ++_gpuBusyTicks;
+        if (smoothing) _smoothingPolicy.Busy(tick);
+    } else {
+        CVPixelBufferRef image = _playback->video.TakeFrame();
+        const bool fresh = image != nullptr;
+        bool attemptBlend = false;
+        if (fresh && smoothing) {
+            const bool spareTick = _smoothingPolicy.NewFrame(tick);
+            attemptBlend = spareTick && _frameHistory.previous && !_frameHistory.pending;
+        } else if (!fresh && smoothing && _frameHistory.pending && _frameHistory.previous) {
+            // Complete the previous synthetic/real pair, but favor the
+            // newest real picture if one has arrived in the meantime.
+            image = CVPixelBufferRetain(_frameHistory.previous);
+        }
+        if (image) {
+            _videoWidth = static_cast<int>(CVPixelBufferGetWidth(image));
+            _videoHeight = static_cast<int>(CVPixelBufferGetHeight(image));
+            const auto submitStart = CACurrentMediaTime();
+            bool synthetic = false;
+            const bool rendered = _renderer && _renderer->Render(image,
+                attemptBlend ? _frameHistory.previous : nullptr, &synthetic);
+            const double submitMs = (CACurrentMediaTime() - submitStart) * 1000.0;
+            _renderSubmitMs += submitMs;
+            _renderSubmitPeakMs = std::max(_renderSubmitPeakMs, submitMs);
+            ++_renderSamples;
+            if (smoothing) {
+                _smoothingPolicy.Submit(submitMs, CACurrentMediaTime());
+                if (fresh && rendered)
+                    _frameHistory.Remember(image, synthetic);
+                else if (fresh) {
+                    _frameHistory.Reset();
+                    _smoothingPolicy.Busy(tick);
+                } else {
+                    _frameHistory.pending = false;
+                }
+            }
+            CVPixelBufferRelease(image);
+            if (rendered) {
+                ++_shownFrames;
+                _renderFailures = 0;
+                _lastFrameAt = CACurrentMediaTime();
+                _panel.hidden = YES;
+            } else if (++_renderFailures >= 60) {
+                [self stopPlaybackWithMessage:@"Metal no ha podido mostrar el vídeo." dismiss:NO];
+                return;
+            }
         }
     }
     const CFTimeInterval now = CACurrentMediaTime();
@@ -766,6 +884,7 @@ static NSString *TVStreamError(const std::string &error) {
     const auto stats = _playback->stream.Stats();
     const auto decoded = _playback->video.DecodedFrames();
     const auto presented = _renderer ? _renderer->PresentedFrames() : 0;
+    const auto generated = _renderer ? _renderer->InterpolatedPresentedFrames() : 0;
     if (_statsAt > 0 && enabled) {
         const double seconds = now - _statsAt;
         const auto rate = [seconds](std::uint64_t current, std::uint64_t previous) {
@@ -778,17 +897,22 @@ static NSString *TVStreamError(const std::string &error) {
         NSString *decoder = hardware == HW::Hardware ? @"HW" : hardware == HW::Software ? @"SW" : @"Sin confirmar";
         const auto dec = _playback->video.Stats();
         const CGSize target = _renderer ? ((CAMetalLayer *)_renderer->Layer()).drawableSize : CGSizeZero;
+        NSString *smoothing = !_smoothingEnabled ? @"OFF" :
+            (!_renderer || !_renderer->SupportsInterpolation()) ? @"No disponible" :
+            _smoothingPolicy.Suspended(now) ? @"En pausa (carga)" : @"AUTO";
         _statsLabel.text = [NSString stringWithFormat:
             @"  RX %d×%d · %.1f Mb/s · RTT %@ · sol. %d FPS\n"
             @"  FPS: RX %.1f · DEC %.1f · Envío GPU %.1f · Pantalla %.1f\n"
             @"  Decoder %@ · Metal %.0f×%.0f · Ciclo UI %.1f Hz\n"
-            @"  Envío Metal %.1f ms (pico %.1f ms)\n"
+            @"  Envío Metal %.1f ms (pico %.1f ms) · GPU ocupada %.1f/s\n"
+            @"  Suavizado %@ · FPS generados %.1f (incluidos en Pantalla)\n"
             @"  Descartes red %llu · DEC %llu · Reemplazos %llu · Fallos %llu  ",
             _videoWidth, _videoHeight, mbps, rtt, _requestedPrefs.fps,
             rate(stats.video_units, _statsReceived), rate(decoded, _statsDecoded),
             rate(_shownFrames, _statsFrames), rate(presented, _statsPresented),
             decoder, target.width, target.height, rate(_displayTicks, _statsTicks),
             _renderSamples ? _renderSubmitMs / _renderSamples : 0.0, _renderSubmitPeakMs,
+            rate(_gpuBusyTicks, _statsGpuBusyTicks), smoothing, rate(generated, _statsInterpolated),
             (unsigned long long)stats.video_units_dropped, (unsigned long long)dec.dropped,
             (unsigned long long)_playback->video.ReplacedFrames(), (unsigned long long)dec.failures];
     }
@@ -798,7 +922,9 @@ static NSString *TVStreamError(const std::string &error) {
     _statsReceived = stats.video_units;
     _statsDecoded = decoded;
     _statsPresented = presented;
+    _statsInterpolated = generated;
     _statsTicks = _displayTicks;
+    _statsGpuBusyTicks = _gpuBusyTicks;
     _renderSubmitMs = 0.0;
     _renderSubmitPeakMs = 0.0;
     _renderSamples = 0;
@@ -827,6 +953,8 @@ static NSString *TVStreamError(const std::string &error) {
         return;
     }
     _stopping = YES;
+    _frameHistory.Reset();
+    _smoothingPolicy.Reset();
     _menuOpen = NO;
     _menuBackdrop.hidden = YES;
     _statsLabel.hidden = YES;

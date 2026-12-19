@@ -81,6 +81,26 @@ fragment float4 video_fragment(Varyings in [[stage_in]],
     return float4(clamp(yuv_to_rgb * yuv, 0.0, 1.0), 1.0);
 }
 
+// A deliberately cheap, optional intermediate frame: blend the two actual
+// decoded pictures on the GPU. This is not optical-flow or motion-vector
+// reconstruction. Strong changes favor the newer frame to reduce ghosting.
+fragment float4 video_interpolated_fragment(Varyings in [[stage_in]],
+                               texture2d<float> luma [[texture(0)]],
+                               texture2d<float> chroma [[texture(1)]],
+                               texture2d<float> previous_luma [[texture(2)]],
+                               texture2d<float> previous_chroma [[texture(3)]],
+                               constant Uniforms& u [[buffer(0)]])
+{
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    const float3 a = float3(previous_luma.sample(s, in.uv).r, previous_chroma.sample(s, in.uv).rg);
+    const float3 b = float3(luma.sample(s, in.uv).r, chroma.sample(s, in.uv).rg);
+    const float change = max(abs(a.x - b.x), max(abs(a.y - b.y), abs(a.z - b.z)));
+    const float weight = 0.5 + 0.5 * smoothstep(0.10, 0.35, change);
+    const float3 yuv = mix(a, b, weight) - u.offset.xyz;
+    const float3x3 yuv_to_rgb = float3x3(u.column0.xyz, u.column1.xyz, u.column2.xyz);
+    return float4(clamp(yuv_to_rgb * yuv, 0.0, 1.0), 1.0);
+}
+
 // The deblocking filter: a pass over the luma plane, at its own size, before
 // the picture above. Across each edge of the 8 x 8 grid of the H.264
 // transform, a small step between two flat sides is a compression block, not
@@ -163,15 +183,21 @@ struct MetalVideoRenderer::State
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
+    id<MTLRenderPipelineState> interpolator;
     // The deblocking pass and the luma plane it writes, kept between pictures.
     id<MTLRenderPipelineState> deblock;
     id<MTLTexture> deblocked;
     CAMetalLayer* layer;
     CVMetalTextureCacheRef cache = nullptr;
     Filter filter {};
+    CGSize maximum_drawable = CGSizeZero;
     // Shared independently of the renderer so pending callbacks can finish safely.
     std::shared_ptr<std::atomic<std::uint64_t>> presented =
         std::make_shared<std::atomic<std::uint64_t>>(0);
+    std::shared_ptr<std::atomic<std::uint64_t>> interpolated_presented =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
+    std::shared_ptr<std::atomic<unsigned>> in_flight =
+        std::make_shared<std::atomic<unsigned>>(0);
 
     ~State()
     {
@@ -209,6 +235,15 @@ std::unique_ptr<MetalVideoRenderer> MetalVideoRenderer::Create(Filter filter)
         descriptor.fragmentFunction = [library newFunctionWithName:@"video_fragment"];
         descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         state->pipeline = [state->device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+#if TARGET_OS_TV
+        // An optional second shader. A failure does not disable normal video.
+        auto interpolation = [[MTLRenderPipelineDescriptor alloc] init];
+        interpolation.vertexFunction = descriptor.vertexFunction;
+        interpolation.fragmentFunction = [library newFunctionWithName:@"video_interpolated_fragment"];
+        interpolation.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (interpolation.fragmentFunction)
+            state->interpolator = [state->device newRenderPipelineStateWithDescriptor:interpolation error:&error];
+#endif
         if (filter.deblock)
         {
             auto pass = [[MTLRenderPipelineDescriptor alloc] init];
@@ -235,8 +270,13 @@ std::unique_ptr<MetalVideoRenderer> MetalVideoRenderer::Create(Filter filter)
         layer.framebufferOnly = YES;
         layer.opaque = YES;
         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        // Two drawables: a picture is never queued behind another one.
+#if TARGET_OS_TV
+        // One active GPU job below, but a spare drawable avoids blocking the
+        // UI/gamepad thread while Core Animation is holding the front buffer.
+        layer.maximumDrawableCount = 3;
+#else
         layer.maximumDrawableCount = 2;
+#endif
         // The shader writes BT.709-encoded values; let the system match them
         // to the display as AVFoundation does for video.
         if (const auto space = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709))
@@ -266,13 +306,41 @@ void MetalVideoRenderer::SetSharpen(float amount)
     state_->filter.sharpen = std::clamp(amount, 0.0f, 1.0f);
 }
 
+void MetalVideoRenderer::SetMaximumDrawableSize(CGSize maximum)
+{
+    state_->maximum_drawable = maximum;
+}
+
 std::uint64_t MetalVideoRenderer::PresentedFrames() const
 {
     return state_->presented->load(std::memory_order_relaxed);
 }
 
-bool MetalVideoRenderer::Render(CVPixelBufferRef image)
+std::uint64_t MetalVideoRenderer::InterpolatedPresentedFrames() const
 {
+    return state_->interpolated_presented->load(std::memory_order_relaxed);
+}
+
+bool MetalVideoRenderer::SupportsInterpolation() const
+{
+    return state_->interpolator != nil;
+}
+
+bool MetalVideoRenderer::CanRenderNow() const
+{
+#if TARGET_OS_TV
+    return state_->in_flight->load(std::memory_order_acquire) == 0;
+#else
+    return true;
+#endif
+}
+
+bool MetalVideoRenderer::Render(CVPixelBufferRef image, CVPixelBufferRef previous, bool* interpolated)
+{
+    if (interpolated)
+        *interpolated = false;
+    if (!CanRenderNow())
+        return false;
     @autoreleasepool
     {
         auto& state = *state_;
@@ -289,7 +357,15 @@ bool MetalVideoRenderer::Render(CVPixelBufferRef image)
 
         const CGSize bounds = state.layer.bounds.size;
         const CGFloat scale = state.layer.contentsScale;
-        const CGSize size = CGSizeMake(std::round(bounds.width * scale), std::round(bounds.height * scale));
+        if (bounds.width <= 0 || bounds.height <= 0 || scale <= 0)
+            return false;
+        const double native_width = bounds.width * scale;
+        const double native_height = bounds.height * scale;
+        double cap = 1.0;
+        if (state.maximum_drawable.width > 0 && state.maximum_drawable.height > 0)
+            cap = std::min({1.0, state.maximum_drawable.width / native_width,
+                                 state.maximum_drawable.height / native_height});
+        const CGSize size = CGSizeMake(std::round(native_width * cap), std::round(native_height * cap));
         if (size.width < 1 || size.height < 1)
             return false;
         if (!CGSizeEqualToSize(state.layer.drawableSize, size))
@@ -306,11 +382,35 @@ bool MetalVideoRenderer::Render(CVPixelBufferRef image)
             CFRelease(luma);
             return false;
         }
+        CVMetalTextureRef prior_luma = nullptr, prior_chroma = nullptr;
+        if (previous && state.interpolator && !state.deblock &&
+            CVPixelBufferGetPixelFormatType(previous) == format &&
+            CVPixelBufferGetWidthOfPlane(previous, 0) == width &&
+            CVPixelBufferGetHeightOfPlane(previous, 0) == height &&
+            CVPixelBufferGetWidthOfPlane(previous, 1) == chroma_width &&
+            CVPixelBufferGetHeightOfPlane(previous, 1) == chroma_height &&
+            MatrixFor(previous) == MatrixFor(image))
+        {
+            const auto prior_y = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+                state.cache, previous, nullptr, MTLPixelFormatR8Unorm, width, height, 0, &prior_luma);
+            const auto prior_uv = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+                state.cache, previous, nullptr, MTLPixelFormatRG8Unorm, chroma_width, chroma_height, 1, &prior_chroma);
+            if (prior_y != kCVReturnSuccess || prior_uv != kCVReturnSuccess)
+            {
+                if (prior_luma) CFRelease(prior_luma);
+                if (prior_chroma) CFRelease(prior_chroma);
+                prior_luma = prior_chroma = nullptr;
+            }
+        }
+        const bool blended = prior_luma && prior_chroma;
         id<CAMetalDrawable> drawable = [state.layer nextDrawable];
-        if (!drawable)
+        id<MTLCommandBuffer> commands = drawable ? [state.queue commandBuffer] : nil;
+        if (!drawable || !commands)
         {
             CFRelease(luma);
             CFRelease(chroma);
+            if (prior_luma) CFRelease(prior_luma);
+            if (prior_chroma) CFRelease(prior_chroma);
             return false;
         }
 
@@ -334,7 +434,6 @@ bool MetalVideoRenderer::Render(CVPixelBufferRef image)
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
 
-        id<MTLCommandBuffer> commands = [state.queue commandBuffer];
         id<MTLTexture> luma_texture = CVMetalTextureGetTexture(luma);
         if (state.deblock)
         {
@@ -370,29 +469,52 @@ bool MetalVideoRenderer::Render(CVPixelBufferRef image)
         [encoder setViewport:(MTLViewport){std::floor((size.width - shown_width) / 2),
                                            std::floor((size.height - shown_height) / 2),
                                            shown_width, shown_height, 0.0, 1.0}];
-        [encoder setRenderPipelineState:state.pipeline];
+        [encoder setRenderPipelineState:blended ? state.interpolator : state.pipeline];
         [encoder setFragmentTexture:luma_texture atIndex:0];
         [encoder setFragmentTexture:CVMetalTextureGetTexture(chroma) atIndex:1];
+        if (blended)
+        {
+            [encoder setFragmentTexture:CVMetalTextureGetTexture(prior_luma) atIndex:2];
+            [encoder setFragmentTexture:CVMetalTextureGetTexture(prior_chroma) atIndex:3];
+        }
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
 #if TARGET_OS_TV
         const auto presented = state.presented;
+        const auto generated = state.interpolated_presented;
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             if (shown.presentedTime > 0.0)
+            {
                 presented->fetch_add(1, std::memory_order_relaxed);
+                if (blended)
+                    generated->fetch_add(1, std::memory_order_relaxed);
+            }
         }];
 #endif
         [commands presentDrawable:drawable];
 
         // The decoded surface must outlive the GPU work that samples it.
         CVPixelBufferRetain(image);
+        CVPixelBufferRef retained_previous = blended ? CVPixelBufferRetain(previous) : nullptr;
+#if TARGET_OS_TV
+        const auto in_flight = state.in_flight;
+        in_flight->fetch_add(1, std::memory_order_acq_rel);
+#endif
         [commands addCompletedHandler:^(id<MTLCommandBuffer>) {
             CFRelease(luma);
             CFRelease(chroma);
+            if (prior_luma) CFRelease(prior_luma);
+            if (prior_chroma) CFRelease(prior_chroma);
+            if (retained_previous) CVPixelBufferRelease(retained_previous);
             CVPixelBufferRelease(image);
+#if TARGET_OS_TV
+            in_flight->fetch_sub(1, std::memory_order_release);
+#endif
         }];
         [commands commit];
+        if (interpolated)
+            *interpolated = blended;
         return true;
     }
 }

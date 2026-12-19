@@ -29,6 +29,11 @@ jobs:
           xcrun --sdk appletvos --show-sdk-version
           cmake --version
 
+      - name: Probar política de suavizado FPS
+        run: |
+          xcrun clang++ -std=c++20 -Wall -Wextra -Werror -I app/src tests/frame_smoothing_policy_test.cpp -o /tmp/lunatv-smoothing-test
+          /tmp/lunatv-smoothing-test
+
       - name: Preparar Python
         uses: actions/setup-python@v5
         with:
@@ -96,6 +101,6 @@ jobs:
       - name: Publicar archivo IPA
         uses: actions/upload-artifact@v4
         with:
-          name: LunaTV-v1.1-experimental
+          name: LunaTV-v1.1-experimental-fps
           path: dist/LunaTV.ipa
           if-no-files-found: error

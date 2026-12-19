@@ -37,12 +37,20 @@ class MetalVideoRenderer
     CALayer* Layer() const;
     // Main-thread adjustment; no pipeline recreation or frame buffering.
     void SetSharpen(float amount);
+    // Zero disables the local cap; independent of the remote stream resolution.
+    void SetMaximumDrawableSize(CGSize maximum);
     // Actual drawable presentations reported by Metal on tvOS.
     std::uint64_t PresentedFrames() const;
+    std::uint64_t InterpolatedPresentedFrames() const;
+    bool SupportsInterpolation() const;
+    // tvOS keeps at most one GPU job in flight; never wait to submit another.
+    bool CanRenderNow() const;
 
     // Main thread. Draws the picture aspect-fit at the layer's pixel size and
     // presents it at the next display refresh. False when nothing was shown.
-    bool Render(CVPixelBufferRef image);
+    // When previous is supplied, use an optional low-cost temporal blend.
+    // If unavailable or incompatible, draws the original and reports false in interpolated.
+    bool Render(CVPixelBufferRef image, CVPixelBufferRef previous = nullptr, bool* interpolated = nullptr);
 
   private:
     struct State;

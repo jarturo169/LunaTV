@@ -178,6 +178,7 @@ static NSString *const TVHeightKey = @"LunaTV.video.height";
 static NSString *const TVFpsKey = @"LunaTV.video.fps";
 static NSString *const TVMbpsKey = @"LunaTV.video.mbps";
 static NSString *const TVStatsKey = @"LunaTV.video.stats";
+static NSString *const TVRenderKey = @"LunaTV.video.render";
 
 static int TVChoice(NSString *key, int fallback, NSArray<NSNumber *> *allowed) {
     NSInteger value = [NSUserDefaults.standardUserDefaults integerForKey:key];
@@ -200,7 +201,23 @@ static NSString *TVQualityLabel(const lunanx::PlaybackPreferences &prefs) {
     return [NSString stringWithFormat:@"%dp · %d FPS · máx. %d Mb/s", prefs.height, prefs.fps, prefs.mbps];
 }
 
-static void TVShowSettings(UIViewController *presenter) {
+// Local GPU rendering is independent of the quality negotiated with Amazon.
+enum class TVRenderMode { Performance = 1, Native = 2, Sharper = 3 };
+static TVRenderMode TVRenderPreference() {
+    return static_cast<TVRenderMode>(TVChoice(TVRenderKey, 1, @[@1,@2,@3]));
+}
+static NSString *TVRenderLabel(TVRenderMode mode) {
+    switch (mode) {
+        case TVRenderMode::Performance: return @"Rendimiento (máx. 1080p)";
+        case TVRenderMode::Native: return @"Resolución nativa";
+        case TVRenderMode::Sharper: return @"Nitidez (máx. 1080p)";
+    }
+    return @"Rendimiento";
+}
+static float TVSharpen(TVRenderMode mode) {
+    return mode == TVRenderMode::Sharper ? 0.35f : 0.0f;
+}
+static void TVShowSettings(UIViewController *presenter, void (^didChange)(void) = nil) {
     const auto prefs = TVPreferences();
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Ajustes de streaming"
         message:[NSString stringWithFormat:@"%@\nLos cambios se aplican a la próxima partida. Amazon puede negociar una calidad inferior.", TVQualityLabel(prefs)]
@@ -225,6 +242,7 @@ static void TVShowSettings(UIViewController *presenter) {
                 [defaults setInteger:height forKey:TVHeightKey];
                 [defaults setInteger:fps forKey:TVFpsKey];
                 [defaults setInteger:mbps forKey:TVMbpsKey];
+                if (didChange) didChange();
             }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
@@ -243,7 +261,9 @@ struct TVPlayback {
     lunanx::LunaStreamSession stream;
 
     TVPlayback(std::shared_ptr<LunaClient> c, const Game &game)
-        : client(std::move(c)), video(), audio(),
+        : client(std::move(c)),
+          video({}, lunaone::apple::VideoDecoder::Mode::Asynchronous,
+                    lunaone::apple::VideoDecoder::Acceleration::Hardware), audio(),
           stream(*client, game, {
               [this](std::span<const std::uint8_t> bytes, std::uint32_t timestamp) {
                   return video.Submit(bytes, timestamp);
@@ -356,6 +376,9 @@ static NSString *TVStreamError(const std::string &error) {
     BOOL _waitForNeutral;
     UIButton *_resumeButton;
     UIButton *_statsButton;
+    UIButton *_qualityButton;
+    UIButton *_renderButton;
+    UILabel *_menuNote;
     UIStackView *_gameMenu;
     UIView *_menuBackdrop;
     UILabel *_statsLabel;
@@ -364,6 +387,14 @@ static NSString *TVStreamError(const std::string &error) {
     std::uint64_t _statsBytes;
     std::uint64_t _shownFrames;
     std::uint64_t _statsFrames;
+    std::uint64_t _statsReceived;
+    std::uint64_t _statsDecoded;
+    std::uint64_t _statsPresented;
+    std::uint64_t _statsTicks;
+    std::uint64_t _displayTicks;
+    double _renderSubmitMs;
+    double _renderSubmitPeakMs;
+    std::uint64_t _renderSamples;
     int _videoWidth;
     int _videoHeight;
 }
@@ -405,19 +436,21 @@ static NSString *TVStreamError(const std::string &error) {
         [_exitButton.heightAnchor constraintEqualToConstant:88]
     ]];
     _menuBackdrop = [[UIView alloc] init];
-    _menuBackdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.80];
+    _menuBackdrop.backgroundColor = [UIColor colorWithWhite:0.02 alpha:0.94];
     _menuBackdrop.translatesAutoresizingMaskIntoConstraints = NO;
     _menuBackdrop.hidden = YES;
     [self.view addSubview:_menuBackdrop];
     UILabel *menuTitle = CatalogLabel(@"Menú de partida", 52, YES);
     menuTitle.textAlignment = NSTextAlignmentCenter;
-    UILabel *menuNote = CatalogLabel(@"La partida sigue activa en Amazon.\nLos ajustes de calidad se aplican a la próxima partida.", 25, NO);
-    menuNote.textAlignment = NSTextAlignmentCenter;
+    _menuNote = CatalogLabel(@"", 26, NO);
+    _menuNote.textAlignment = NSTextAlignmentCenter;
     _resumeButton = [self gameMenuButton:@"Continuar partida" action:@selector(resumeGame)];
-    _statsButton = [self gameMenuButton:@"Mostrar / ocultar estadísticas" action:@selector(toggleStats)];
-    UIButton *settings = [self gameMenuButton:@"Ajustes de calidad" action:@selector(openGameSettings)];
+    _statsButton = [self gameMenuButton:@"Estadísticas" action:@selector(toggleStats)];
+    _qualityButton = [self gameMenuButton:@"Ajustes de calidad" action:@selector(openGameSettings)];
+    _renderButton = [self gameMenuButton:@"Renderizado Metal" action:@selector(openRenderSettings)];
     UIButton *leave = [self gameMenuButton:@"Finalizar partida" action:@selector(closePlayer)];
-    _gameMenu = [[UIStackView alloc] initWithArrangedSubviews:@[menuTitle,menuNote,_resumeButton,_statsButton,settings,leave]];
+    _gameMenu = [[UIStackView alloc] initWithArrangedSubviews:@[menuTitle,_menuNote,_resumeButton,_statsButton,_qualityButton,_renderButton,leave]];
+    [self updateMenuState];
     _gameMenu.axis = UILayoutConstraintAxisVertical;
     _gameMenu.alignment = UIStackViewAlignmentFill;
     _gameMenu.spacing = 22;
@@ -431,7 +464,7 @@ static NSString *TVStreamError(const std::string &error) {
         [_gameMenu.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [_gameMenu.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
         [_gameMenu.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-100],
-        [_gameMenu.widthAnchor constraintEqualToConstant:750]
+        [_gameMenu.widthAnchor constraintEqualToConstant:960]
     ]];
     _statsLabel = CatalogLabel(@"", 24, NO);
     _statsLabel.font = [UIFont monospacedDigitSystemFontOfSize:24 weight:UIFontWeightMedium];
@@ -451,12 +484,55 @@ static NSString *TVStreamError(const std::string &error) {
 }
 - (UIButton *)gameMenuButton:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = title;
     button.configuration = cfg;
+    // Explicit, contrasting states for both focus and persistent selection.
+    button.configurationUpdateHandler = ^(UIButton *item) {
+        UIButtonConfiguration *current = item.configuration;
+        const BOOL focused = item.isFocused || item.isHighlighted;
+        const BOOL selected = item.isSelected;
+        UIColor *green = [UIColor colorWithRed:0.22 green:0.84 blue:0.56 alpha:1];
+        UIColor *fill = focused ? (selected ? green : UIColor.whiteColor) :
+            (selected ? [UIColor colorWithRed:0.10 green:0.28 blue:0.21 alpha:1] :
+                        [UIColor colorWithWhite:0.16 alpha:1]);
+        current.baseForegroundColor = focused ? UIColor.blackColor : UIColor.whiteColor;
+        current.baseBackgroundColor = fill;
+        UIBackgroundConfiguration *background = [UIBackgroundConfiguration clearConfiguration];
+        background.backgroundColor = fill;
+        background.cornerRadius = 12;
+        background.strokeWidth = focused ? 4 : 2;
+        background.strokeColor = focused ? [UIColor colorWithRed:0.26 green:0.63 blue:1 alpha:1] :
+            (selected ? green : [UIColor colorWithWhite:0.32 alpha:1]);
+        current.background = background;
+        item.configuration = current;
+    };
     [button addTarget:self action:action forControlEvents:UIControlEventPrimaryActionTriggered];
     [button.heightAnchor constraintEqualToConstant:74].active = YES;
+    [button setNeedsUpdateConfiguration];
     return button;
+}
+- (void)updateMenuState {
+    const BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:TVStatsKey];
+    _statsButton.selected = enabled;
+    UIButtonConfiguration *statsCfg = _statsButton.configuration;
+    statsCfg.title = enabled ? @"Estadísticas: ACTIVADAS ✓" : @"Estadísticas: DESACTIVADAS";
+    _statsButton.configuration = statsCfg;
+    [_statsButton setNeedsUpdateConfiguration];
+    const auto next = TVPreferences();
+    const auto active = _started ? _requestedPrefs : next;
+    const bool pending = next.height != active.height || next.fps != active.fps || next.mbps != active.mbps;
+    _menuNote.text = pending
+        ? [NSString stringWithFormat:@"Perfil de esta partida: %@\nPróxima partida: %@", TVQualityLabel(active), TVQualityLabel(next)]
+        : [NSString stringWithFormat:@"Perfil de esta partida: %@\nLa partida sigue activa en Amazon.", TVQualityLabel(active)];
+    UIButtonConfiguration *qualityCfg = _qualityButton.configuration;
+    qualityCfg.title = pending ? @"Ajustes de calidad • cambio pendiente" : @"Ajustes de calidad";
+    _qualityButton.configuration = qualityCfg;
+    [_qualityButton setNeedsUpdateConfiguration];
+    UIButtonConfiguration *renderCfg = _renderButton.configuration;
+    renderCfg.title = [NSString stringWithFormat:@"Metal: %@", TVRenderLabel(TVRenderPreference())];
+    _renderButton.configuration = renderCfg;
+    [_renderButton setNeedsUpdateConfiguration];
 }
 - (void)gameBackPressed {
     if (self.presentedViewController) return;
@@ -474,6 +550,8 @@ static NSString *TVStreamError(const std::string &error) {
     _playback->stream.SetGamepad(lunanx::input::GamepadState{});
     [self setGamepadCapture:NO];
     _menuBackdrop.hidden = NO;
+    _statsLabel.hidden = YES;
+    [self updateMenuState];
     [self setNeedsFocusUpdate];
     [self updateFocusIfNeeded];
 }
@@ -482,16 +560,52 @@ static NSString *TVStreamError(const std::string &error) {
     _menuOpen = NO;
     _waitForNeutral = YES;
     _menuBackdrop.hidden = YES;
+    _statsLabel.hidden = ![NSUserDefaults.standardUserDefaults boolForKey:TVStatsKey] || _lastFrameAt == 0;
     [self setGamepadCapture:TVActiveGamepad(_gamepad) != nil];
 }
 - (void)toggleStats {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     BOOL enabled = ![defaults boolForKey:TVStatsKey];
     [defaults setBool:enabled forKey:TVStatsKey];
-    _statsLabel.hidden = !enabled;
+    _statsLabel.hidden = !enabled || _menuOpen || _lastFrameAt == 0;
+    [self updateMenuState];
 }
 - (void)openGameSettings {
-    TVShowSettings(self);
+    __weak LunaTVPlayerController *weakSelf = self;
+    TVShowSettings(self, ^{ [weakSelf updateMenuState]; });
+}
+- (void)openRenderSettings {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Renderizado Metal"
+        message:@"El cambio es inmediato. Rendimiento limita el trabajo de la GPU a 1080p; Nitidez realza bordes al escalar. No modifica la resolución recibida de Amazon."
+        preferredStyle:UIAlertControllerStyleAlert];
+    const TVRenderMode modes[] = {TVRenderMode::Performance, TVRenderMode::Native, TVRenderMode::Sharper};
+    const auto active = TVRenderPreference();
+    __weak LunaTVPlayerController *weakSelf = self;
+    for (const auto mode : modes) {
+        NSString *title = TVRenderLabel(mode);
+        if (mode == active) title = [title stringByAppendingString:@" ✓"];
+        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [NSUserDefaults.standardUserDefaults setInteger:static_cast<int>(mode) forKey:TVRenderKey];
+            [weakSelf applyRendererSettings];
+            [weakSelf updateMenuState];
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)applyRendererSettings {
+    if (!_renderer) return;
+    const auto mode = TVRenderPreference();
+    const CGSize bounds = self.view.bounds.size;
+    CGFloat scale = self.view.window ? self.view.window.screen.scale : 1.0;
+    if (mode != TVRenderMode::Native && bounds.width > 0 && bounds.height > 0)
+        scale = std::min(scale, std::min(CGFloat(1920) / bounds.width, CGFloat(1080) / bounds.height));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _renderer->Layer().frame = self.view.bounds;
+    _renderer->Layer().contentsScale = scale;
+    [CATransaction commit];
+    _renderer->SetSharpen(TVSharpen(mode));
 }
 - (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments {
     if (_menuOpen) return @[_resumeButton];
@@ -500,13 +614,7 @@ static NSString *TVStreamError(const std::string &error) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (_renderer) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        _renderer->Layer().frame = self.view.bounds;
-        _renderer->Layer().contentsScale = self.view.window ? self.view.window.screen.scale : 1.0;
-        [CATransaction commit];
-    }
+    [self applyRendererSettings];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -517,7 +625,7 @@ static NSString *TVStreamError(const std::string &error) {
         _requestedPrefs = TVPreferences();
         if (!lunanx::SavePlaybackPreferences(_requestedPrefs))
             throw std::runtime_error("playback preferences unavailable");
-        _renderer = lunaone::apple::MetalVideoRenderer::Create({0.0f, 0.0f, false});
+        _renderer = lunaone::apple::MetalVideoRenderer::Create({0.0f, TVSharpen(TVRenderPreference()), false});
         if (!_renderer) throw std::runtime_error("Metal unavailable");
         [self.view.layer insertSublayer:_renderer->Layer() atIndex:0];
         [self viewDidLayoutSubviews];
@@ -540,7 +648,7 @@ static NSString *TVStreamError(const std::string &error) {
         _lastPhase = TVLaunchPhase::Checking;
         _playback->stream.Start();
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame:)];
-        _displayLink.preferredFramesPerSecond = 60;
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
         [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     } catch (const std::exception &error) {
         NSString *message = std::string(error.what()) == "Metal unavailable"
@@ -596,14 +704,22 @@ static NSString *TVStreamError(const std::string &error) {
 
 - (void)renderFrame:(CADisplayLink *)link {
     if (!_playback || _stopping) return;
+    ++_displayTicks;
     if (_playback->stream.Finished()) {
         [self stopPlaybackWithMessage:TVStreamError(_playback->stream.Error()) dismiss:NO];
         return;
     }
+    // Prioritize controller sampling before Metal can wait for a drawable.
+    if (![self updateGamepad]) return;
     if (CVImageBufferRef image = _playback->video.TakeFrame()) {
         _videoWidth = static_cast<int>(CVPixelBufferGetWidth(image));
         _videoHeight = static_cast<int>(CVPixelBufferGetHeight(image));
+        const auto submitStart = CACurrentMediaTime();
         bool rendered = _renderer && _renderer->Render(image);
+        const double submitMs = (CACurrentMediaTime() - submitStart) * 1000.0;
+        _renderSubmitMs += submitMs;
+        _renderSubmitPeakMs = std::max(_renderSubmitPeakMs, submitMs);
+        ++_renderSamples;
         CFRelease(image);
         if (rendered) {
             ++_shownFrames;
@@ -615,7 +731,6 @@ static NSString *TVStreamError(const std::string &error) {
             return;
         }
     }
-    if (![self updateGamepad]) return;
     const CFTimeInterval now = CACurrentMediaTime();
     [self updateStreamStats:now];
     if (_lastFrameAt > 0 && now - _lastFrameAt > 15) {
@@ -647,20 +762,46 @@ static NSString *TVStreamError(const std::string &error) {
     if (!_playback) return;
     BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:TVStatsKey];
     _statsLabel.hidden = !enabled || _lastFrameAt == 0 || _menuOpen;
-    if (now - _statsAt < 1.0) return;
+    if (now - _statsAt < 2.0) return;
     const auto stats = _playback->stream.Stats();
+    const auto decoded = _playback->video.DecodedFrames();
+    const auto presented = _renderer ? _renderer->PresentedFrames() : 0;
     if (_statsAt > 0 && enabled) {
-        double seconds = now - _statsAt;
-        double fps = (_shownFrames - _statsFrames) / seconds;
-        double mbps = (stats.received_bytes - _statsBytes) * 8.0 / seconds / 1000000.0;
+        const double seconds = now - _statsAt;
+        const auto rate = [seconds](std::uint64_t current, std::uint64_t previous) {
+            return current >= previous ? (current - previous) / seconds : 0.0;
+        };
+        const double mbps = rate(stats.received_bytes, _statsBytes) * 8.0 / 1000000.0;
         NSString *rtt = stats.transport_rtt_ms < 0 ? @"—" : [NSString stringWithFormat:@"%d ms",stats.transport_rtt_ms];
-        NSString *decoder = _playback->video.HardwareActive() ? @"HW" : @"SW";
-        _statsLabel.text = [NSString stringWithFormat:@"  %d×%d · %.1f FPS · %.1f Mb/s · RTT %@\n  Decodificador %@ · Vídeo descartado: %llu  ",
-            _videoWidth,_videoHeight,fps,mbps,rtt,decoder,(unsigned long long)stats.video_units_dropped];
+        using HW = lunaone::apple::VideoDecoder::HardwareStatus;
+        const auto hardware = _playback->video.HardwareState();
+        NSString *decoder = hardware == HW::Hardware ? @"HW" : hardware == HW::Software ? @"SW" : @"Sin confirmar";
+        const auto dec = _playback->video.Stats();
+        const CGSize target = _renderer ? ((CAMetalLayer *)_renderer->Layer()).drawableSize : CGSizeZero;
+        _statsLabel.text = [NSString stringWithFormat:
+            @"  RX %d×%d · %.1f Mb/s · RTT %@ · sol. %d FPS\n"
+            @"  FPS: RX %.1f · DEC %.1f · Envío GPU %.1f · Pantalla %.1f\n"
+            @"  Decoder %@ · Metal %.0f×%.0f · Ciclo UI %.1f Hz\n"
+            @"  Envío Metal %.1f ms (pico %.1f ms)\n"
+            @"  Descartes red %llu · DEC %llu · Reemplazos %llu · Fallos %llu  ",
+            _videoWidth, _videoHeight, mbps, rtt, _requestedPrefs.fps,
+            rate(stats.video_units, _statsReceived), rate(decoded, _statsDecoded),
+            rate(_shownFrames, _statsFrames), rate(presented, _statsPresented),
+            decoder, target.width, target.height, rate(_displayTicks, _statsTicks),
+            _renderSamples ? _renderSubmitMs / _renderSamples : 0.0, _renderSubmitPeakMs,
+            (unsigned long long)stats.video_units_dropped, (unsigned long long)dec.dropped,
+            (unsigned long long)_playback->video.ReplacedFrames(), (unsigned long long)dec.failures];
     }
     _statsAt = now;
     _statsBytes = stats.received_bytes;
     _statsFrames = _shownFrames;
+    _statsReceived = stats.video_units;
+    _statsDecoded = decoded;
+    _statsPresented = presented;
+    _statsTicks = _displayTicks;
+    _renderSubmitMs = 0.0;
+    _renderSubmitPeakMs = 0.0;
+    _renderSamples = 0;
 }
 - (void)closePlayer {
     [self stopPlaybackWithMessage:nil dismiss:YES];

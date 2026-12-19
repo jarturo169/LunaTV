@@ -5,6 +5,7 @@
 #include <CoreVideo/CoreVideo.h>
 
 #include <memory>
+#include <cstdint>
 
 namespace lunaone::apple
 {
@@ -34,6 +35,10 @@ class MetalVideoRenderer
     MetalVideoRenderer& operator=(const MetalVideoRenderer&) = delete;
 
     CALayer* Layer() const;
+    // Main-thread adjustment; no pipeline recreation or frame buffering.
+    void SetSharpen(float amount);
+    // Actual drawable presentations reported by Metal on tvOS.
+    std::uint64_t PresentedFrames() const;
 
     // Main thread. Draws the picture aspect-fit at the layer's pixel size and
     // presents it at the next display refresh. False when nothing was shown.

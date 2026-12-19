@@ -92,6 +92,7 @@ void VideoDecoder::Reset()
     }
     if (format_)
         CFRelease(std::exchange(format_, nullptr));
+    hardware_.store(HardwareStatus::Unknown);
     needs_idr_.store(true);
 }
 
@@ -112,6 +113,7 @@ bool VideoDecoder::CreateSession()
         return false;
     }
     picture_logged_.store(false);
+    hardware_rechecked_ = false;
     LogStream();
     return true;
 }
@@ -166,15 +168,28 @@ bool VideoDecoder::CreateSession(bool hardware, bool require_hardware)
     // deblocking filter.
     const bool low_delay = lunanx::LoadPlaybackPreferences().low_delay;
     VTSessionSetProperty(session_, kVTDecompressionPropertyKey_RealTime, low_delay ? kCFBooleanTrue : kCFBooleanFalse);
-    hardware_.store(false);
-    CFTypeRef used = nullptr;
-    if (VTSessionCopyProperty(session_, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                              kCFAllocatorDefault, &used) == noErr && used)
-    {
-        hardware_.store(CFEqual(used, kCFBooleanTrue));
-        CFRelease(used);
-    }
+    // Do not mistake an unavailable property for software decoding on tvOS.
+    hardware_.store(HardwareStatus::Unknown);
+    RefreshHardwareStatus();
+    lunanx::LogRuntimeEvent("apple", "decoder_acceleration",
+        "require_hardware=" + std::to_string(require_hardware));
     return true;
+}
+
+void VideoDecoder::RefreshHardwareStatus()
+{
+    if (!session_)
+        return;
+    CFTypeRef used = nullptr;
+    const auto hw_status = VTSessionCopyProperty(session_,
+        kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+        kCFAllocatorDefault, &used);
+    if (hw_status == noErr && used && CFGetTypeID(used) == CFBooleanGetTypeID())
+        hardware_.store(CFEqual(used, kCFBooleanTrue) ? HardwareStatus::Hardware : HardwareStatus::Software);
+    if (used)
+        CFRelease(used);
+    lunanx::LogRuntimeEvent("apple", "decoder_acceleration_status",
+        "property_status=" + std::to_string(hw_status));
 }
 
 void VideoDecoder::LogStream() const
@@ -191,7 +206,8 @@ void VideoDecoder::LogStream() const
         " matrix=" + Describe(CMFormatDescriptionGetExtension(format_, kCMFormatDescriptionExtension_YCbCrMatrix)) +
         " primaries=" + Describe(CMFormatDescriptionGetExtension(format_, kCMFormatDescriptionExtension_ColorPrimaries)) +
         " transfer=" + Describe(CMFormatDescriptionGetExtension(format_, kCMFormatDescriptionExtension_TransferFunction)) +
-        " decoder=" + (hardware_.load() ? "hardware" : "software"));
+        " decoder=" + (HardwareState() == HardwareStatus::Hardware ? "hardware" :
+                        HardwareState() == HardwareStatus::Software ? "software" : "unknown"));
 }
 
 void VideoDecoder::LogPicture(CVImageBufferRef image)
@@ -260,6 +276,14 @@ bool VideoDecoder::Submit(std::span<const std::uint8_t> annex_b, std::uint32_t t
         first_timestamp_ = timestamp;
     }
 
+    // Some sessions cannot report their acceleration until a picture is decoded.
+    // Retry once from the submit thread, not from the asynchronous callback.
+    if (!hardware_rechecked_ && picture_logged_.load() && HardwareState() == HardwareStatus::Unknown)
+    {
+        hardware_rechecked_ = true;
+        RefreshHardwareStatus();
+    }
+
     CMBlockBufferRef block = nullptr;
     if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, avcc.size(), kCFAllocatorDefault,
                                           nullptr, 0, avcc.size(), kCMBlockBufferAssureMemoryNowFlag, &block) != noErr)
@@ -313,7 +337,10 @@ void VideoDecoder::Decoded(void* context, void*, OSStatus status, VTDecodeInfoFl
         std::lock_guard lock(decoder.mutex_);
         notify = !decoder.latest_;
         if (decoder.latest_)
+        {
+            decoder.replaced_.fetch_add(1, std::memory_order_relaxed);
             CFRelease(decoder.latest_);
+        }
         decoder.latest_ = image;
     }
     decoder.decoded_.fetch_add(1);

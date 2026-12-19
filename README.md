@@ -10,6 +10,20 @@
 
 Native, unofficial Amazon Luna client for Apple TV. The first release candidate has successfully streamed a game on a first-generation Apple TV 4K. Other Apple TV models and long gameplay sessions are not yet validated.
 
+## Rama experimental 1.1 — diagnóstico de fluidez (19 de diciembre de 2026)
+
+Esta rama conserva la versión estable 1.0 RC1 en `main`. El IPA experimental se compila en [Actions](https://github.com/jarturo169/LunaTV/actions/workflows/build-tvos.yml) y se publica como `LunaTV-v1.1-experimental`. Usa el mismo identificador de aplicación; guarda el IPA estable antes de reemplazarlo.
+
+- Preferencia por decodificación acelerada (si no puede crearse la sesión requerida, se usa la selección automática). El indicador HW/SW solo se afirma si VideoToolbox lo confirma; de lo contrario muestra «Sin confirmar».
+- Estadísticas cada dos segundos: RX (unidades de vídeo recibidas), DEC (imágenes decodificadas), Envío GPU (trabajos de dibujo enviados), Pantalla (presentaciones confirmadas por Metal), ciclo UI, resolución de renderizado y contadores de errores, reemplazos y pérdidas de red.
+- Menú con foco contrastado, estado persistente de estadísticas, perfil solicitado y aviso cuando hay una calidad pendiente para la siguiente partida.
+- Metal: Rendimiento (limitado a 1080p, por defecto), Resolución nativa y Nitidez (reescalado espacial y filtro de bordes). Se pueden cambiar en caliente sin modificar el flujo de Amazon.
+- El mando se muestrea antes de enviar vídeo a Metal, para no retrasar el informe de entrada por el renderizado de ese ciclo. También se mide el tiempo de envío a Metal (media y pico), que no es el tiempo total de respuesta del mando. El audio mantiene su implementación anterior; HomePods confirmado por el usuario posteriormente en v1.0 RC1.
+
+### Prueba en Apple TV
+
+Usa 1080p / 60 FPS y una partida jugable (no solo una cinemática). Activa estadísticas en el menú, deja que se estabilicen y compara Rendimiento frente a Resolución nativa y Nitidez. Captura los cuatro FPS y el ciclo UI en las mismas condiciones durante varios minutos. El perfil solicitado no garantiza esa calidad ni fotogramas reales del servidor. La nitidez no genera fotogramas nuevos, y no se ha implementado interpolación. La calidad de streaming se aplica al iniciar otra partida.
+
 ## Funcionalidades de tvOS
 
 - Vinculación de cuenta de Amazon mediante QR y almacenamiento de sesión en el llavero.

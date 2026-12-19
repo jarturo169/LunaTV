@@ -3,6 +3,9 @@ name: LunaTV Build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - experimental/v1.1
 
 permissions:
   contents: read
@@ -93,6 +96,6 @@ jobs:
       - name: Publicar archivo IPA
         uses: actions/upload-artifact@v4
         with:
-          name: LunaTV-v1.0-rc1
+          name: LunaTV-v1.1-experimental
           path: dist/LunaTV.ipa
           if-no-files-found: error

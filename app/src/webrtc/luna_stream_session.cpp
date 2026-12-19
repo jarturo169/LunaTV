@@ -235,11 +235,17 @@ struct LunaStreamSession::Connection
         self.last_video = self.last_media;
         self.picture_lag.Add(self.last_media, packet->timestamp);
         PeerVideoRtpStats stats{};
-        if (peer_connection_get_video_rtp_stats(self.peer, &stats) == 0 &&
-            stats.access_units_dropped > self.last_rtp_damage)
+        if (peer_connection_get_video_rtp_stats(self.peer, &stats) == 0)
         {
-            self.last_rtp_damage = stats.access_units_dropped;
-            self.awaiting_keyframe = self.needs_keyframe = true;
+            self.owner.video_units_dropped_.store(stats.access_units_dropped, std::memory_order_relaxed);
+            self.owner.video_rtp_packets_.store(stats.primary_packets, std::memory_order_relaxed);
+            self.owner.video_ssrc_mismatches_.store(stats.primary_ssrc_mismatches, std::memory_order_relaxed);
+            self.owner.srtp_decrypt_failures_.store(stats.srtp_decrypt_failures, std::memory_order_relaxed);
+            if (stats.access_units_dropped > self.last_rtp_damage)
+            {
+                self.last_rtp_damage = stats.access_units_dropped;
+                self.awaiting_keyframe = self.needs_keyframe = true;
+            }
         }
         if (self.awaiting_keyframe && !packet->keyframe)
             return;

@@ -21,6 +21,7 @@ class VideoDecoder
     // Automatic when no hardware decoder accepts the stream. Software uses
     // Apple's CPU decoder.
     enum class Acceleration { Automatic, Hardware, Software };
+    enum class HardwareStatus { Unknown, Hardware, Software };
     struct Counters
     {
         std::uint64_t awaiting_keyframe;
@@ -37,7 +38,9 @@ class VideoDecoder
     void RequireKeyframe() { needs_idr_.store(true); }
     CVImageBufferRef TakeFrame(); // Transfers the retained reference to the caller.
     std::uint64_t DecodedFrames() const { return decoded_.load(); }
-    bool HardwareActive() const { return hardware_.load(); }
+    bool HardwareActive() const { return HardwareState() == HardwareStatus::Hardware; }
+    HardwareStatus HardwareState() const { return hardware_.load(); }
+    std::uint64_t ReplacedFrames() const { return replaced_.load(); }
     Counters Stats() const;
 
   private:
@@ -46,6 +49,7 @@ class VideoDecoder
     bool CreateSession();
     bool CreateSession(bool allow_software, bool require_hardware);
     void Reset();
+    void RefreshHardwareStatus();
     void LogStream() const;
     static void LogPicture(CVImageBufferRef image);
 
@@ -66,8 +70,10 @@ class VideoDecoder
     std::atomic<std::uint64_t> dropped_ {0};
     std::atomic<std::uint64_t> restarts_ {0};
     std::atomic<OSStatus> last_error_ {noErr};
-    std::atomic<bool> hardware_ {false};
+    std::atomic<HardwareStatus> hardware_ {HardwareStatus::Unknown};
+    std::atomic<std::uint64_t> replaced_ {0};
     std::atomic<bool> needs_idr_ {true};
+    bool hardware_rechecked_ = false; // Accessed only by the submit thread.
     std::uint32_t first_timestamp_ = 0;
 };
 

@@ -8,6 +8,7 @@
 #include <TargetConditionals.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -168,6 +169,9 @@ struct MetalVideoRenderer::State
     CAMetalLayer* layer;
     CVMetalTextureCacheRef cache = nullptr;
     Filter filter {};
+    // Shared independently of the renderer so pending callbacks can finish safely.
+    std::shared_ptr<std::atomic<std::uint64_t>> presented =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
 
     ~State()
     {
@@ -255,6 +259,16 @@ std::unique_ptr<MetalVideoRenderer> MetalVideoRenderer::Create(Filter filter)
 CALayer* MetalVideoRenderer::Layer() const
 {
     return state_->layer;
+}
+
+void MetalVideoRenderer::SetSharpen(float amount)
+{
+    state_->filter.sharpen = std::clamp(amount, 0.0f, 1.0f);
+}
+
+std::uint64_t MetalVideoRenderer::PresentedFrames() const
+{
+    return state_->presented->load(std::memory_order_relaxed);
 }
 
 bool MetalVideoRenderer::Render(CVPixelBufferRef image)
@@ -362,6 +376,13 @@ bool MetalVideoRenderer::Render(CVPixelBufferRef image)
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
+#if TARGET_OS_TV
+        const auto presented = state.presented;
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+            if (shown.presentedTime > 0.0)
+                presented->fetch_add(1, std::memory_order_relaxed);
+        }];
+#endif
         [commands presentDrawable:drawable];
 
         // The decoded surface must outlive the GPU work that samples it.

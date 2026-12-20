@@ -37,6 +37,8 @@ class LunaStreamSession
         std::function<bool(std::span<const std::uint8_t>, std::uint32_t)> video;
         std::function<void(std::span<const std::uint8_t>, std::uint16_t)> audio;
         std::function<void(const std::string&)> status;
+        std::function<bool()> video_recovery_needed = {};
+        std::function<void()> video_discontinuity = {};
     };
 
     struct Counters
@@ -52,6 +54,7 @@ class LunaStreamSession
         std::uint64_t gamepad_changes;
         int transport_rtt_ms;
         int transport_rtt_p95_ms;
+        std::uint64_t rtx_recovered, nack_requested;
     };
 
     LunaStreamSession(const luna::LunaClient& client, luna::Game game, Callbacks callbacks);
@@ -218,6 +221,7 @@ class LunaStreamSession
     std::atomic<std::uint64_t> audio_packets_ {0};
     std::atomic<std::uint64_t> gamepad_reports_ {0};
     std::atomic<std::uint64_t> gamepad_changes_ {0};
+    std::atomic<std::uint64_t> rtx_recovered_ {0}, nack_requested_ {0};
     std::atomic<int> transport_rtt_ms_ {-1};
     std::atomic<int> transport_rtt_p95_ms_ {-1};
 };

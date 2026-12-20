@@ -90,9 +90,11 @@ void VideoDecoder::Reset()
 {
     if (session_)
     {
+        const auto reset_start = MonotonicMs();
         VTDecompressionSessionWaitForAsynchronousFrames(session_);
         VTDecompressionSessionInvalidate(session_);
         CFRelease(std::exchange(session_, nullptr));
+        reset_peak_ms_.store(std::max(reset_peak_ms_.load(), MonotonicMs() - reset_start));
         pending_.store(0);
         restarts_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -311,7 +313,8 @@ bool VideoDecoder::Submit(std::span<const std::uint8_t> annex_b, std::uint32_t t
         return false;
 
     needs_idr_.store(false);
-    pending_.fetch_add(1);
+    const auto pending = pending_.fetch_add(1) + 1;
+    peak_pending_.store(std::max(peak_pending_.load(), pending));
     status = VTDecompressionSessionDecodeFrame(session_, sample, flags_, nullptr, nullptr);
     CFRelease(sample);
     if (status == noErr)
@@ -357,13 +360,15 @@ void VideoDecoder::Decoded(void* context, void*, OSStatus status, VTDecodeInfoFl
 
 VideoDecoder::Counters VideoDecoder::Stats() const
 {
-    return {awaiting_keyframe_.load(), failures_.load(), dropped_.load(), restarts_.load(), last_error_.load()};
+    return {awaiting_keyframe_.load(), failures_.load(), dropped_.load(), restarts_.load(), last_error_.load(),
+            reset_peak_ms_.load(), peak_pending_.load()};
 }
 
-CVImageBufferRef VideoDecoder::TakeFrame()
+CVImageBufferRef VideoDecoder::TakeFrame(double display_lead_ms)
 {
     std::lock_guard lock(mutex_);
-    return frames_.Pop(MonotonicMs()).release();
+    const auto now = MonotonicMs();
+    return frames_.Pop(now, now + display_lead_ms).release();
 }
 
 VideoDecoder::PresentationMetrics VideoDecoder::PresentationStats() const

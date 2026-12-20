@@ -26,6 +26,7 @@
 #include "core/app_paths.hpp"
 #include "core/playback_preferences.hpp"
 #include "stream/frame_smoothing_policy.hpp"
+#include "stream/video_decode_worker.hpp"
 
 using namespace lunanx::luna;
 
@@ -288,6 +289,7 @@ struct TVPlayback {
     std::shared_ptr<LunaClient> client;
     lunaone::apple::VideoDecoder video;
     lunaone::apple::AudioOutput audio;
+    lunaone::stream::VideoDecodeWorker decodeWorker;
     lunanx::LunaStreamSession stream;
 
     TVPlayback(std::shared_ptr<LunaClient> c, const Game &game, bool buffered)
@@ -296,9 +298,20 @@ struct TVPlayback {
                     lunaone::apple::VideoDecoder::Acceleration::Hardware,
                     buffered ? lunaone::apple::VideoDecoder::Presentation::Buffered :
                                lunaone::apple::VideoDecoder::Presentation::Latest), audio(),
+          decodeWorker([this](std::span<const std::uint8_t> bytes, std::uint32_t timestamp, bool recover) {
+              @autoreleasepool {
+                  if (recover) video.RequireKeyframe();
+                  // A short burst need not reset a healthy asynchronous decoder.
+                  // Only the decode thread waits, never the network thread.
+                  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                  while (video.PendingFrames() >= 4 && std::chrono::steady_clock::now() < end)
+                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return video.Submit(bytes, timestamp);
+              }
+          }),
           stream(*client, game, {
               [this](std::span<const std::uint8_t> bytes, std::uint32_t timestamp) {
-                  return video.Submit(bytes, timestamp);
+                  return decodeWorker.Enqueue(bytes, timestamp);
               },
               [this](std::span<const std::uint8_t> bytes, std::uint16_t sequence) {
                   audio.Submit(bytes, sequence);
@@ -316,7 +329,9 @@ struct TVPlayback {
                       phase.store(TVLaunchPhase::Queued);
                   } else if (status.starts_with("Connecting to Luna") || status.starts_with("WebRTC "))
                       phase.store(TVLaunchPhase::Connecting);
-              }
+              },
+              [this] { return decodeWorker.TakeKeyframeRequest(); },
+              [this] { decodeWorker.Discontinuity(); }
           }) {}
 };
 
@@ -325,7 +340,7 @@ static GCController *TVActiveGamepad(GCController *previous) {
     if (previous.extendedGamepad && [GCController.controllers containsObject:previous])
         return previous;
     GCController *current = GCController.current;
-    if (current.extendedGamepad) return current;
+    if (current.extendedGamepad && [GCController.controllers containsObject:current]) return current;
     for (GCController *controller in GCController.controllers)
         if (controller.extendedGamepad) return controller;
     return nil;
@@ -403,6 +418,8 @@ static NSString *TVStreamError(const std::string &error) {
     CFTimeInterval _phaseAt;
     TVLaunchPhase _lastPhase;
     GCController *_gamepad;
+    void (^_oldPadHandler)(GCExtendedGamepad *, GCControllerElement *);
+    dispatch_queue_t _oldPadQueue;
     BOOL _capturingGamepad;
     BOOL _menuOpen;
     BOOL _waitForNeutral;
@@ -619,7 +636,7 @@ static NSString *TVStreamError(const std::string &error) {
     _waitForNeutral = YES;
     _menuBackdrop.hidden = YES;
     _statsLabel.hidden = ![NSUserDefaults.standardUserDefaults boolForKey:TVStatsKey] || _lastFrameAt == 0;
-    [self setGamepadCapture:TVActiveGamepad(_gamepad) != nil];
+    [self updateGamepad];
 }
 - (void)toggleStats {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -732,6 +749,8 @@ static NSString *TVStreamError(const std::string &error) {
         _startedAt = CACurrentMediaTime();
         _phaseAt = _startedAt;
         _lastPhase = TVLaunchPhase::Checking;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(gamepadConnectionsChanged:) name:GCControllerDidConnectNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(gamepadConnectionsChanged:) name:GCControllerDidDisconnectNotification object:nil];
         _playback->stream.Start();
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame:)];
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
@@ -756,12 +775,37 @@ static NSString *TVStreamError(const std::string &error) {
         ((GCEventViewController *)root).controllerUserInteractionEnabled = !capture;
 }
 
+- (void)detachGamepad {
+    if (_gamepad) {
+        _gamepad.extendedGamepad.valueChangedHandler = _oldPadHandler;
+        if (_oldPadQueue) _gamepad.handlerQueue = _oldPadQueue;
+    }
+    _oldPadHandler = nil;
+    _oldPadQueue = nil;
+    _gamepad = nil;
+}
+- (void)gamepadConnectionsChanged:(NSNotification *)notification {
+    (void)notification;
+    __weak LunaTVPlayerController *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateGamepad]; });
+}
 - (BOOL)updateGamepad {
     if (!_playback || _stopping || _lastFrameAt == 0) return YES;
     GCController *controller = TVActiveGamepad(_gamepad);
     if (controller != _gamepad) {
         _playback->stream.SetGamepad(lunanx::input::GamepadState{});
+        [self detachGamepad];
         _gamepad = controller;
+        if (controller) {
+            _oldPadQueue = controller.handlerQueue;
+            _oldPadHandler = controller.extendedGamepad.valueChangedHandler;
+            controller.handlerQueue = dispatch_get_main_queue();
+            __weak LunaTVPlayerController *weakSelf = self;
+            controller.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *pad, GCControllerElement *element) {
+                (void)pad; (void)element;
+                [weakSelf updateGamepad];
+            };
+        }
         _playback->stream.SetControllerConnected(controller != nil);
     }
     if (_menuOpen) {
@@ -795,8 +839,6 @@ static NSString *TVStreamError(const std::string &error) {
         [self stopPlaybackWithMessage:TVStreamError(_playback->stream.Error()) dismiss:NO];
         return;
     }
-    // Prioritize controller sampling before Metal can wait for a drawable.
-    if (![self updateGamepad]) return;
     const auto tick = CACurrentMediaTime();
     const bool smoothing = _smoothingEnabled && !_menuOpen && _renderer && _renderer->SupportsInterpolation();
     if (smoothing)
@@ -812,7 +854,8 @@ static NSString *TVStreamError(const std::string &error) {
         ++_gpuBusyTicks;
         if (smoothing) _smoothingPolicy.Busy(tick);
     } else {
-        CVPixelBufferRef image = _playback->video.TakeFrame();
+        const double lead = std::clamp((link.targetTimestamp - CACurrentMediaTime()) * 1000.0, 0.0, 35.0);
+        CVPixelBufferRef image = _playback->video.TakeFrame(lead);
         const bool fresh = image != nullptr;
         bool attemptBlend = false;
         if (fresh && smoothing) {
@@ -849,7 +892,9 @@ static NSString *TVStreamError(const std::string &error) {
             if (rendered) {
                 ++_shownFrames;
                 _renderFailures = 0;
+                const bool firstPicture = _lastFrameAt == 0;
                 _lastFrameAt = CACurrentMediaTime();
+                if (firstPicture) [self updateGamepad];
                 _panel.hidden = YES;
             } else if (++_renderFailures >= 60) {
                 [self stopPlaybackWithMessage:@"Metal no ha podido mostrar el vídeo." dismiss:NO];
@@ -906,6 +951,7 @@ static NSString *TVStreamError(const std::string &error) {
         const auto hardware = _playback->video.HardwareState();
         NSString *decoder = hardware == HW::Hardware ? @"HW" : hardware == HW::Software ? @"SW" : @"Sin confirmar";
         const auto dec = _playback->video.Stats();
+        const auto work = _playback->decodeWorker.Stats();
         const CGSize target = _renderer ? ((CAMetalLayer *)_renderer->Layer()).drawableSize : CGSizeZero;
         NSString *smoothing = !_smoothingEnabled ? @"OFF" :
             (!_renderer || !_renderer->SupportsInterpolation()) ? @"No disponible" :
@@ -919,7 +965,10 @@ static NSString *TVStreamError(const std::string &error) {
             @"  Búfer %lu/%lu · objetivo %lu · espera %.1f ms · vacíos %.1f/s · precarga %.1f/s\n"
             @"  Reemplazos/s: lleno %.1f · viejo %.1f · PTS %.1f · ráfaga máx %lu · pausa máx %.0f ms\n"
             @"  Intervalos de pantalla >25 ms: %.1f/s (referencia 60 FPS)\n"
-            @"  Descartes red %llu · DEC %llu · Reemplazos %llu · Fallos %llu  ",
+            @"  Descartes red %llu · DEC %llu · Reemplazos %llu · Fallos %llu\n"
+            @"  RTX %llu · NACK %llu · RX pausa %.0f ms · ráfaga %lu\n"
+            @"  Cola DEC %lu/%lu · espera máx %.0f ms · envío máx %.0f ms · pérdidas %llu\n"
+            @"  Reinicios DEC %llu · espera reset máx %.1f ms · pendientes máx %u · reloj saltos %llu  ",
             _videoWidth, _videoHeight, mbps, rtt, _requestedPrefs.fps,
             rate(stats.video_units, _statsReceived), rate(decoded, _statsDecoded),
             rate(_shownFrames, _statsFrames), rate(presented, _statsPresented),
@@ -932,7 +981,13 @@ static NSString *TVStreamError(const std::string &error) {
             rate(buffer.rejected_pts, _statsRejectedPTS), (unsigned long)buffer.peak_burst, buffer.peak_arrival_gap_ms,
             rate(longGaps, _statsLongGaps),
             (unsigned long long)stats.video_units_dropped, (unsigned long long)dec.dropped,
-            (unsigned long long)buffer.replaced, (unsigned long long)dec.failures];
+            (unsigned long long)buffer.replaced, (unsigned long long)dec.failures,
+            (unsigned long long)stats.rtx_recovered, (unsigned long long)stats.nack_requested,
+            work.peak_arrival_gap_ms, (unsigned long)work.peak_burst,
+            (unsigned long)work.depth, (unsigned long)work.peak_depth,
+            work.peak_wait_ms, work.peak_submit_ms, (unsigned long long)work.discarded,
+            (unsigned long long)dec.restarts, dec.reset_peak_ms, dec.peak_pending,
+            (unsigned long long)buffer.clock_drops];
     }
     _statsAt = now;
     _statsBytes = stats.received_bytes;
@@ -987,7 +1042,7 @@ static NSString *TVStreamError(const std::string &error) {
         _playback->stream.SetGamepad(lunanx::input::GamepadState{});
         _playback->stream.SetControllerConnected(false);
     }
-    _gamepad = nil;
+    [self detachGamepad];
     [_displayLink invalidate];
     _displayLink = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];

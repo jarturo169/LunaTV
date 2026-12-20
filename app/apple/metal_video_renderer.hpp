@@ -42,6 +42,8 @@ class MetalVideoRenderer
     // Actual drawable presentations reported by Metal on tvOS.
     std::uint64_t PresentedFrames() const;
     std::uint64_t InterpolatedPresentedFrames() const;
+    // Number of consecutive confirmed presentations separated by >25 ms.
+    std::uint64_t LongPresentationGaps() const;
     bool SupportsInterpolation() const;
     // tvOS keeps at most one GPU job in flight; never wait to submit another.
     bool CanRenderNow() const;

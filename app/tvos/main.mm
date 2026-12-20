@@ -290,10 +290,12 @@ struct TVPlayback {
     lunaone::apple::AudioOutput audio;
     lunanx::LunaStreamSession stream;
 
-    TVPlayback(std::shared_ptr<LunaClient> c, const Game &game)
+    TVPlayback(std::shared_ptr<LunaClient> c, const Game &game, bool buffered)
         : client(std::move(c)),
           video({}, lunaone::apple::VideoDecoder::Mode::Asynchronous,
-                    lunaone::apple::VideoDecoder::Acceleration::Hardware), audio(),
+                    lunaone::apple::VideoDecoder::Acceleration::Hardware,
+                    buffered ? lunaone::apple::VideoDecoder::Presentation::Buffered :
+                               lunaone::apple::VideoDecoder::Presentation::Latest), audio(),
           stream(*client, game, {
               [this](std::span<const std::uint8_t> bytes, std::uint32_t timestamp) {
                   return video.Submit(bytes, timestamp);
@@ -426,6 +428,9 @@ static NSString *TVStreamError(const std::string &error) {
     std::uint64_t _displayTicks;
     std::uint64_t _gpuBusyTicks;
     std::uint64_t _statsGpuBusyTicks;
+    std::uint64_t _statsEmptyPolls;
+    std::uint64_t _statsPrimeWaits;
+    std::uint64_t _statsLongGaps;
     bool _smoothingEnabled;
     TVFrameHistory _frameHistory;
     lunanx::video::FrameSmoothingPolicy _smoothingPolicy;
@@ -719,7 +724,7 @@ static NSString *TVStreamError(const std::string &error) {
         _idleTimerChanged = YES;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(enteredBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioInterrupted:) name:AVAudioSessionInterruptionNotification object:audioSession];
-        _playback = std::make_shared<TVPlayback>(_playerClient, _game);
+        _playback = std::make_shared<TVPlayback>(_playerClient, _game, _requestedPrefs.fps >= 50);
         _playerStatus.text = @"Conectando con Amazon Luna… Pulsa Atrás para cancelar.";
         _startedAt = CACurrentMediaTime();
         _phaseAt = _startedAt;
@@ -799,7 +804,7 @@ static NSString *TVStreamError(const std::string &error) {
     }
 
     // Do not block the UI thread or accumulate GPU work behind a slow frame.
-    // The decoder keeps the latest picture until the renderer is ready.
+    // The decoder retains a bounded queue (60 FPS) or the latest picture.
     if (_renderer && !_renderer->CanRenderNow()) {
         ++_gpuBusyTicks;
         if (smoothing) _smoothingPolicy.Busy(tick);
@@ -885,6 +890,8 @@ static NSString *TVStreamError(const std::string &error) {
     const auto decoded = _playback->video.DecodedFrames();
     const auto presented = _renderer ? _renderer->PresentedFrames() : 0;
     const auto generated = _renderer ? _renderer->InterpolatedPresentedFrames() : 0;
+    const auto longGaps = _renderer ? _renderer->LongPresentationGaps() : 0;
+    const auto buffer = _playback->video.PresentationStats();
     if (_statsAt > 0 && enabled) {
         const double seconds = now - _statsAt;
         const auto rate = [seconds](std::uint64_t current, std::uint64_t previous) {
@@ -906,6 +913,8 @@ static NSString *TVStreamError(const std::string &error) {
             @"  Decoder %@ · Metal %.0f×%.0f · Ciclo UI %.1f Hz\n"
             @"  Envío Metal %.1f ms (pico %.1f ms) · GPU ocupada %.1f/s\n"
             @"  Suavizado %@ · FPS generados %.1f (incluidos en Pantalla)\n"
+            @"  Búfer %lu/%lu · espera últ. %.1f ms · vacíos %.1f/s · precarga %.1f/s\n"
+            @"  Intervalos de pantalla >25 ms: %.1f/s (referencia 60 FPS)\n"
             @"  Descartes red %llu · DEC %llu · Reemplazos %llu · Fallos %llu  ",
             _videoWidth, _videoHeight, mbps, rtt, _requestedPrefs.fps,
             rate(stats.video_units, _statsReceived), rate(decoded, _statsDecoded),
@@ -913,8 +922,11 @@ static NSString *TVStreamError(const std::string &error) {
             decoder, target.width, target.height, rate(_displayTicks, _statsTicks),
             _renderSamples ? _renderSubmitMs / _renderSamples : 0.0, _renderSubmitPeakMs,
             rate(_gpuBusyTicks, _statsGpuBusyTicks), smoothing, rate(generated, _statsInterpolated),
+            (unsigned long)buffer.depth, (unsigned long)buffer.capacity, buffer.last_wait_ms,
+            rate(buffer.empty_polls, _statsEmptyPolls), rate(buffer.prime_waits, _statsPrimeWaits),
+            rate(longGaps, _statsLongGaps),
             (unsigned long long)stats.video_units_dropped, (unsigned long long)dec.dropped,
-            (unsigned long long)_playback->video.ReplacedFrames(), (unsigned long long)dec.failures];
+            (unsigned long long)buffer.replaced, (unsigned long long)dec.failures];
     }
     _statsAt = now;
     _statsBytes = stats.received_bytes;
@@ -925,6 +937,9 @@ static NSString *TVStreamError(const std::string &error) {
     _statsInterpolated = generated;
     _statsTicks = _displayTicks;
     _statsGpuBusyTicks = _gpuBusyTicks;
+    _statsEmptyPolls = buffer.empty_polls;
+    _statsPrimeWaits = buffer.prime_waits;
+    _statsLongGaps = longGaps;
     _renderSubmitMs = 0.0;
     _renderSubmitPeakMs = 0.0;
     _renderSamples = 0;

@@ -10,6 +10,15 @@
 
 Native, unofficial Amazon Luna client for Apple TV. The first release candidate has successfully streamed a game on a first-generation Apple TV 4K. Other Apple TV models and long gameplay sessions are not yet validated.
 
+## Rama experimental 1.4 — baja latencia por Wi-Fi
+
+- Decodificación en un hilo serie separado de WebRTC, con cola acotada por unidades, memoria y antigüedad.
+- Solicitud inmediata de IDR al detectar una nueva discontinuidad; intervalos anteriores para repeticiones.
+- Presentación con objetivo inicial de 2 imágenes, máximo 3, precarga de 33 ms y antigüedad máxima de 100 ms. Conserva capacidad de 8 para absorber ráfagas breves; usa PTS y el próximo tick de pantalla para presentar y ponerse al día.
+- El mando usa notificaciones de cambios de GameController en la cola principal, independientemente de CADisplayLink.
+- Estadísticas de retransmisiones, cola de decodificación, reinicios y tiempo máximo de reset. Conserva los límites de recuperación RTP para diagnosticar el Wi-Fi sin cambiar todas las variables.
+- Artefacto: `LunaTV-v1.4-low-latency`. Las ramas anteriores permanecen intactas. Las pruebas unitarias no sustituyen las pruebas en el dispositivo.
+
 ## Rama experimental 1.3 — búfer adaptativo (20 de diciembre de 2026)
 
 La 1.2 siguió mostrando unos 44 FPS tanto a 1080p como a 720p, con 60 recibidos/decodificados, 13–17 lecturas vacías por segundo y cerca de 15 reemplazos/s. El suavizado AUTO no produjo imágenes sintéticas. Estos datos son compatibles con ráfagas de fotogramas, pero aún no identifican la causa exacta de los reemplazos.

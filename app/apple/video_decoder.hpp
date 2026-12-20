@@ -33,6 +33,8 @@ class VideoDecoder
         std::uint64_t dropped;
         std::uint64_t restarts;
         OSStatus last_error;
+        double reset_peak_ms;
+        unsigned peak_pending;
     };
 
     explicit VideoDecoder(std::function<void()> frame_ready = {}, Mode mode = Mode::Asynchronous,
@@ -41,7 +43,8 @@ class VideoDecoder
     ~VideoDecoder();
     bool Submit(std::span<const std::uint8_t> annex_b, std::uint32_t timestamp);
     void RequireKeyframe() { needs_idr_.store(true); }
-    CVImageBufferRef TakeFrame(); // Transfers the retained reference to the caller.
+    unsigned PendingFrames() const { return pending_.load(); }
+    CVImageBufferRef TakeFrame(double display_lead_ms = std::numeric_limits<double>::quiet_NaN()); // Transfers the retained reference to the caller.
     std::uint64_t DecodedFrames() const { return decoded_.load(); }
     bool HardwareActive() const { return HardwareState() == HardwareStatus::Hardware; }
     HardwareStatus HardwareState() const { return hardware_.load(); }
@@ -76,6 +79,8 @@ class VideoDecoder
     const Acceleration acceleration_;
     std::atomic<bool> picture_logged_ {false};
     std::atomic<unsigned> pending_ {0};
+    std::atomic<unsigned> peak_pending_ {0};
+    std::atomic<double> reset_peak_ms_ {0.0};
     std::atomic<std::uint64_t> decoded_ {0};
     std::atomic<std::uint64_t> awaiting_keyframe_ {0};
     std::atomic<std::uint64_t> failures_ {0};

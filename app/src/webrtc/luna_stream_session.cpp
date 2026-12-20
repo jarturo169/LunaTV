@@ -234,29 +234,35 @@ struct LunaStreamSession::Connection
         self.last_media = Clock::now();
         self.last_video = self.last_media;
         self.picture_lag.Add(self.last_media, packet->timestamp);
-        PeerVideoRtpStats stats{};
-        if (peer_connection_get_video_rtp_stats(self.peer, &stats) == 0)
-        {
-            self.owner.video_units_dropped_.store(stats.access_units_dropped, std::memory_order_relaxed);
-            self.owner.video_rtp_packets_.store(stats.primary_packets, std::memory_order_relaxed);
-            self.owner.video_ssrc_mismatches_.store(stats.primary_ssrc_mismatches, std::memory_order_relaxed);
-            self.owner.srtp_decrypt_failures_.store(stats.srtp_decrypt_failures, std::memory_order_relaxed);
-            if (stats.access_units_dropped > self.last_rtp_damage)
-            {
-                self.last_rtp_damage = stats.access_units_dropped;
-                self.awaiting_keyframe = self.needs_keyframe = true;
-            }
-        }
-        if (self.awaiting_keyframe && !packet->keyframe)
-            return;
-        if (packet->keyframe)
-            self.awaiting_keyframe = self.needs_keyframe = false;
-
         try
         {
+            PeerVideoRtpStats stats{};
+            if (peer_connection_get_video_rtp_stats(self.peer, &stats) == 0)
+            {
+                self.owner.video_units_dropped_.store(stats.access_units_dropped, std::memory_order_relaxed);
+                self.owner.rtx_recovered_.store(stats.rtx_packets_recovered, std::memory_order_relaxed);
+                self.owner.nack_requested_.store(stats.nack_packets_requested, std::memory_order_relaxed);
+                self.owner.video_rtp_packets_.store(stats.primary_packets, std::memory_order_relaxed);
+                self.owner.video_ssrc_mismatches_.store(stats.primary_ssrc_mismatches, std::memory_order_relaxed);
+                self.owner.srtp_decrypt_failures_.store(stats.srtp_decrypt_failures, std::memory_order_relaxed);
+                if (stats.access_units_dropped > self.last_rtp_damage)
+                {
+                    self.last_rtp_damage = stats.access_units_dropped;
+                    self.NeedKeyframe();
+                    if (self.owner.callbacks_.video_discontinuity) self.owner.callbacks_.video_discontinuity();
+                }
+            }
+            self.CheckVideoRecovery();
+            if (self.awaiting_keyframe && !packet->keyframe)
+                return;
+            if (packet->keyframe) {
+                self.awaiting_keyframe = self.needs_keyframe = false;
+                self.keyframe_requested_for_wait = false;
+            }
+
             if (self.owner.callbacks_.video &&
                 !self.owner.callbacks_.video({packet->data, packet->size}, packet->timestamp))
-                self.awaiting_keyframe = self.needs_keyframe = true;
+                self.NeedKeyframe();
         }
         catch (...) { self.callback_failed = true; }
     }
@@ -318,6 +324,15 @@ struct LunaStreamSession::Connection
     int server_messages = 0;  // Network thread only.
     bool needs_keyframe = true;
     bool awaiting_keyframe = true;
+    bool keyframe_requested_for_wait = false;
+    void NeedKeyframe() {
+        if (!awaiting_keyframe) keyframe_requested_for_wait = false;
+        awaiting_keyframe = needs_keyframe = true;
+    }
+    void CheckVideoRecovery() {
+        if (owner.callbacks_.video_recovery_needed && owner.callbacks_.video_recovery_needed())
+            NeedKeyframe();
+    }
     std::uint32_t last_rtp_damage = 0;
     int audio_payload_type = -1;
 
@@ -801,7 +816,8 @@ LunaStreamSession::Counters LunaStreamSession::Stats() const
     return {received_bytes_.load(), video_units_.load(), video_units_dropped_.load(),
             video_rtp_packets_.load(), video_ssrc_mismatches_.load(), srtp_decrypt_failures_.load(),
             audio_packets_.load(), gamepad_reports_.load(),
-            gamepad_changes_.load(), transport_rtt_ms_.load(), transport_rtt_p95_ms_.load()};
+            gamepad_changes_.load(), transport_rtt_ms_.load(), transport_rtt_p95_ms_.load(),
+            rtx_recovered_.load(), nack_requested_.load()};
 }
 
 std::string LunaStreamSession::Error() const
@@ -1194,6 +1210,7 @@ void LunaStreamSession::Stream(Connection& connection)
                 last_ping = now;
                 connection.Send(kClientChannel, input::EncodePing(input::WallClockMilliseconds()));
             }
+            connection.CheckVideoRecovery();
             if (!connection.awaiting_keyframe) last_picture = connection.last_video;
             // While the picture is frozen, ask again once a keyframe could have
             // arrived: an IDR lost to the same burst used to cost another 450 ms.
@@ -1201,9 +1218,11 @@ void LunaStreamSession::Stream(Connection& connection)
             const auto keyframe_interval = last_picture >= last_keyframe ? 150ms :
                 std::clamp<std::chrono::milliseconds>(250ms + rtt * 2, 250ms, 450ms);
             if ((connection.needs_keyframe || connection.awaiting_keyframe || video_idle >= 2s) &&
-                now - last_keyframe >= keyframe_interval)
+                ((connection.awaiting_keyframe && !connection.keyframe_requested_for_wait) ||
+                 now - last_keyframe >= keyframe_interval))
             {
                 last_keyframe = now;
+                connection.keyframe_requested_for_wait = true;
                 connection.needs_keyframe = peer_connection_request_video_keyframe(peer) < 0;
             }
             send_input(Clock::now());

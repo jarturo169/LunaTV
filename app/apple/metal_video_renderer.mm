@@ -196,6 +196,10 @@ struct MetalVideoRenderer::State
         std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic<std::uint64_t>> interpolated_presented =
         std::make_shared<std::atomic<std::uint64_t>>(0);
+    std::shared_ptr<std::atomic<std::uint64_t>> last_presentation_us =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
+    std::shared_ptr<std::atomic<std::uint64_t>> long_gaps =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic<unsigned>> in_flight =
         std::make_shared<std::atomic<unsigned>>(0);
 
@@ -319,6 +323,11 @@ std::uint64_t MetalVideoRenderer::PresentedFrames() const
 std::uint64_t MetalVideoRenderer::InterpolatedPresentedFrames() const
 {
     return state_->interpolated_presented->load(std::memory_order_relaxed);
+}
+
+std::uint64_t MetalVideoRenderer::LongPresentationGaps() const
+{
+    return state_->long_gaps->load(std::memory_order_relaxed);
 }
 
 bool MetalVideoRenderer::SupportsInterpolation() const
@@ -483,9 +492,24 @@ bool MetalVideoRenderer::Render(CVPixelBufferRef image, CVPixelBufferRef previou
 #if TARGET_OS_TV
         const auto presented = state.presented;
         const auto generated = state.interpolated_presented;
+        const auto last_us = state.last_presentation_us;
+        const auto long_gaps = state.long_gaps;
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-            if (shown.presentedTime > 0.0)
+            const double time = shown.presentedTime;
+            if (time > 0.0 && std::isfinite(time))
             {
+                const auto us = static_cast<std::uint64_t>(time * 1'000'000.0);
+                // Don't move the clock backwards if handlers arrive out of order.
+                auto previous = last_us->load(std::memory_order_relaxed);
+                while (us > previous)
+                {
+                    if (last_us->compare_exchange_weak(previous, us, std::memory_order_relaxed))
+                    {
+                        if (previous != 0 && us - previous > 25'000)
+                            long_gaps->fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
                 presented->fetch_add(1, std::memory_order_relaxed);
                 if (blended)
                     generated->fetch_add(1, std::memory_order_relaxed);

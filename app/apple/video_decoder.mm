@@ -5,6 +5,8 @@
 #include "core/runtime_journal.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -12,6 +14,11 @@ namespace lunaone::apple
 {
 namespace
 {
+double MonotonicMs()
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct StartCode
 {
     std::size_t offset;
@@ -66,8 +73,9 @@ const char* ProfileName(std::uint8_t profile_idc, std::uint8_t constraints)
 }
 } // namespace
 
-VideoDecoder::VideoDecoder(std::function<void()> frame_ready, Mode mode, Acceleration acceleration)
-    : frame_ready_(std::move(frame_ready)),
+VideoDecoder::VideoDecoder(std::function<void()> frame_ready, Mode mode, Acceleration acceleration,
+                           Presentation presentation)
+    : frames_(presentation == Presentation::Buffered), frame_ready_(std::move(frame_ready)),
       flags_(mode == Mode::Asynchronous ? kVTDecodeFrame_EnableAsynchronousDecompression : 0),
       acceleration_(acceleration)
 {
@@ -76,8 +84,6 @@ VideoDecoder::VideoDecoder(std::function<void()> frame_ready, Mode mode, Acceler
 VideoDecoder::~VideoDecoder()
 {
     Reset();
-    if (latest_)
-        CFRelease(latest_);
 }
 
 void VideoDecoder::Reset()
@@ -92,6 +98,11 @@ void VideoDecoder::Reset()
     }
     if (format_)
         CFRelease(std::exchange(format_, nullptr));
+    if (frames_.Buffered())
+    {
+        std::lock_guard lock(mutex_);
+        frames_.Clear();
+    }
     hardware_.store(HardwareStatus::Unknown);
     needs_idr_.store(true);
 }
@@ -313,7 +324,7 @@ bool VideoDecoder::Submit(std::span<const std::uint8_t> annex_b, std::uint32_t t
 }
 
 void VideoDecoder::Decoded(void* context, void*, OSStatus status, VTDecodeInfoFlags flags,
-                           CVImageBufferRef image, CMTime, CMTime)
+                           CVImageBufferRef image, CMTime presentation_time, CMTime)
 {
     auto& decoder = *static_cast<VideoDecoder*>(context);
     decoder.pending_.fetch_sub(1);
@@ -332,16 +343,12 @@ void VideoDecoder::Decoded(void* context, void*, OSStatus status, VTDecodeInfoFl
     if (!decoder.picture_logged_.exchange(true))
         LogPicture(image);
     CFRetain(image);
+    const double pts = CMTIME_IS_NUMERIC(presentation_time) ? CMTimeGetSeconds(presentation_time)
+        : std::numeric_limits<double>::quiet_NaN();
     bool notify;
     {
         std::lock_guard lock(decoder.mutex_);
-        notify = !decoder.latest_;
-        if (decoder.latest_)
-        {
-            decoder.replaced_.fetch_add(1, std::memory_order_relaxed);
-            CFRelease(decoder.latest_);
-        }
-        decoder.latest_ = image;
+        notify = decoder.frames_.Push(RetainedFrame(image), MonotonicMs(), pts);
     }
     decoder.decoded_.fetch_add(1);
     if (notify && decoder.frame_ready_)
@@ -356,7 +363,13 @@ VideoDecoder::Counters VideoDecoder::Stats() const
 CVImageBufferRef VideoDecoder::TakeFrame()
 {
     std::lock_guard lock(mutex_);
-    return std::exchange(latest_, nullptr);
+    return frames_.Pop(MonotonicMs()).release();
+}
+
+VideoDecoder::PresentationMetrics VideoDecoder::PresentationStats() const
+{
+    std::lock_guard lock(mutex_);
+    return frames_.Stats();
 }
 
 } // namespace lunaone::apple

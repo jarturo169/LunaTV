@@ -25,6 +25,7 @@ struct FramePresentationMetrics
     std::uint64_t empty_polls = 0;
     std::uint64_t prime_waits = 0;
     double last_wait_ms = 0.0;
+    std::uint64_t clock_waits = 0, clock_drops = 0;
 };
 
 // A bounded, non-blocking (caller synchronizes) queue for a display-driven
@@ -34,10 +35,10 @@ class FramePresentationQueue
 {
   public:
     static constexpr std::size_t kCapacity = 8;
-    static constexpr std::size_t kInitialTarget = 4;
-    static constexpr std::size_t kMaxTarget = 6;
-    static constexpr double kPrimeWaitMs = 95.0;
-    static constexpr double kMaxAgeMs = 140.0;
+    static constexpr std::size_t kInitialTarget = 2;
+    static constexpr std::size_t kMaxTarget = 3;
+    static constexpr double kPrimeWaitMs = 33.0;
+    static constexpr double kMaxAgeMs = 100.0;
 
     using Metrics = FramePresentationMetrics;
 
@@ -103,11 +104,12 @@ class FramePresentationQueue
             frames_.pop_front();
             ++metrics_.replaced;
             ++metrics_.overflow;
+            anchor_pts_ = std::numeric_limits<double>::quiet_NaN();
         }
         return notify;
     }
 
-    Frame Pop(double now)
+    Frame Pop(double now, double display_time = std::numeric_limits<double>::quiet_NaN())
     {
         if (buffered_)
             Expire(now);
@@ -124,6 +126,7 @@ class FramePresentationQueue
             {
                 metrics_.target = std::min(kMaxTarget, metrics_.target + 1);
                 priming_ = true;
+                anchor_pts_ = std::numeric_limits<double>::quiet_NaN();
             }
             return {};
         }
@@ -133,6 +136,34 @@ class FramePresentationQueue
         {
             ++metrics_.prime_waits;
             return {};
+        }
+        if (buffered_ && std::isfinite(display_time) && std::isfinite(frames_.front().pts))
+        {
+            // Map the sender's PTS epoch onto the next display refresh.
+            // Reanchor after starvation, clock discontinuity or overflow.
+            const auto due = [this](const Entry& entry) {
+                return anchor_display_ + (entry.pts - anchor_pts_) * 1000.0;
+            };
+            if (priming_ || !std::isfinite(anchor_pts_) ||
+                std::abs(due(frames_.front()) - display_time) > kMaxAgeMs)
+            {
+                anchor_pts_ = frames_.front().pts;
+                anchor_display_ = display_time;
+            }
+            // If late, catch up only when a newer frame is already due.
+            while (frames_.size() > 1 && std::isfinite(frames_[1].pts) &&
+                due(frames_.front()) < display_time - 28.0 &&
+                due(frames_[1]) <= display_time + 5.0)
+            {
+                frames_.pop_front();
+                ++metrics_.clock_drops;
+                ++metrics_.replaced;
+            }
+            if (due(frames_.front()) > display_time + 5.0)
+            {
+                ++metrics_.clock_waits;
+                return {};
+            }
         }
         priming_ = false;
         // A recovered stream can use a smaller target on its next rebuffer.
@@ -159,7 +190,7 @@ class FramePresentationQueue
         frames_.clear();
         priming_ = true;
         consecutive_empty_ = 0;
-        last_pts_ = std::numeric_limits<double>::quiet_NaN();
+        last_pts_ = anchor_pts_ = std::numeric_limits<double>::quiet_NaN();
         metrics_.last_wait_ms = 0.0;
         metrics_.target = buffered_ ? kInitialTarget : 1;
         last_arrival_ = std::numeric_limits<double>::quiet_NaN();
@@ -185,6 +216,7 @@ class FramePresentationQueue
         const auto expired = old_size - frames_.size();
         metrics_.replaced += expired;
         metrics_.expired += expired;
+        if (expired) anchor_pts_ = std::numeric_limits<double>::quiet_NaN();
         if (frames_.empty() && old_size != 0)
             priming_ = true;
     }
@@ -196,6 +228,8 @@ class FramePresentationQueue
     double last_arrival_ = std::numeric_limits<double>::quiet_NaN();
     std::size_t burst_ = 0;
     double last_pts_ = std::numeric_limits<double>::quiet_NaN();
+    double anchor_pts_ = std::numeric_limits<double>::quiet_NaN();
+    double anchor_display_ = 0.0;
     std::deque<Entry> frames_;
     Metrics metrics_;
 };

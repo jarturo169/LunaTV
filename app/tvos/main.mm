@@ -430,6 +430,9 @@ static NSString *TVStreamError(const std::string &error) {
     std::uint64_t _statsGpuBusyTicks;
     std::uint64_t _statsEmptyPolls;
     std::uint64_t _statsPrimeWaits;
+    std::uint64_t _statsOverflow;
+    std::uint64_t _statsExpired;
+    std::uint64_t _statsRejectedPTS;
     std::uint64_t _statsLongGaps;
     bool _smoothingEnabled;
     TVFrameHistory _frameHistory;
@@ -913,7 +916,8 @@ static NSString *TVStreamError(const std::string &error) {
             @"  Decoder %@ · Metal %.0f×%.0f · Ciclo UI %.1f Hz\n"
             @"  Envío Metal %.1f ms (pico %.1f ms) · GPU ocupada %.1f/s\n"
             @"  Suavizado %@ · FPS generados %.1f (incluidos en Pantalla)\n"
-            @"  Búfer %lu/%lu · espera últ. %.1f ms · vacíos %.1f/s · precarga %.1f/s\n"
+            @"  Búfer %lu/%lu · objetivo %lu · espera %.1f ms · vacíos %.1f/s · precarga %.1f/s\n"
+            @"  Reemplazos/s: lleno %.1f · viejo %.1f · PTS %.1f · ráfaga máx %lu · pausa máx %.0f ms\n"
             @"  Intervalos de pantalla >25 ms: %.1f/s (referencia 60 FPS)\n"
             @"  Descartes red %llu · DEC %llu · Reemplazos %llu · Fallos %llu  ",
             _videoWidth, _videoHeight, mbps, rtt, _requestedPrefs.fps,
@@ -922,8 +926,10 @@ static NSString *TVStreamError(const std::string &error) {
             decoder, target.width, target.height, rate(_displayTicks, _statsTicks),
             _renderSamples ? _renderSubmitMs / _renderSamples : 0.0, _renderSubmitPeakMs,
             rate(_gpuBusyTicks, _statsGpuBusyTicks), smoothing, rate(generated, _statsInterpolated),
-            (unsigned long)buffer.depth, (unsigned long)buffer.capacity, buffer.last_wait_ms,
+            (unsigned long)buffer.depth, (unsigned long)buffer.capacity, (unsigned long)buffer.target, buffer.last_wait_ms,
             rate(buffer.empty_polls, _statsEmptyPolls), rate(buffer.prime_waits, _statsPrimeWaits),
+            rate(buffer.overflow, _statsOverflow), rate(buffer.expired, _statsExpired),
+            rate(buffer.rejected_pts, _statsRejectedPTS), (unsigned long)buffer.peak_burst, buffer.peak_arrival_gap_ms,
             rate(longGaps, _statsLongGaps),
             (unsigned long long)stats.video_units_dropped, (unsigned long long)dec.dropped,
             (unsigned long long)buffer.replaced, (unsigned long long)dec.failures];
@@ -939,6 +945,9 @@ static NSString *TVStreamError(const std::string &error) {
     _statsGpuBusyTicks = _gpuBusyTicks;
     _statsEmptyPolls = buffer.empty_polls;
     _statsPrimeWaits = buffer.prime_waits;
+    _statsOverflow = buffer.overflow;
+    _statsExpired = buffer.expired;
+    _statsRejectedPTS = buffer.rejected_pts;
     _statsLongGaps = longGaps;
     _renderSubmitMs = 0.0;
     _renderSubmitPeakMs = 0.0;

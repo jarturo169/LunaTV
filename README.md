@@ -10,6 +10,18 @@
 
 Native, unofficial Amazon Luna client for Apple TV. The first release candidate has successfully streamed a game on a first-generation Apple TV 4K. Other Apple TV models and long gameplay sessions are not yet validated.
 
+## Rama experimental 1.2 — cadencia de vídeo (20 de diciembre de 2026)
+
+La rama `experimental/v1.2` conserva la 1.1 y la estable `main` sin cambios. En hardware real, el registro de 1.1 mostró unos 60 FPS recibidos y decodificados, 38–43 presentados a 59,9 Hz y numerosos reemplazos aunque no había ciclos GPU ocupados. Con Metal a 720p persistió el problema.
+
+- tvOS solicita el búfer acotado solo para perfiles de 60 FPS: hasta tres imágenes reales retenidas, sin esperas bloqueantes, con un objetivo de dos imágenes al empezar o tras dos ciclos vacíos. La precarga tiene un umbral de 20 ms y se comprueba cada ciclo.
+- Las imágenes se extraen con CADisplayLink en orden de presentación cuando sus PTS son válidos; si se supera el límite de capacidad o de antigüedad (65 ms), se descartan para impedir que se acumule latencia. A 30 FPS se conserva el modo anterior de imagen más reciente.
+- Estadísticas nuevas: profundidad del búfer, espera de la última imagen extraída, ciclos vacíos, ciclos de precarga e intervalos entre presentaciones confirmadas por Metal superiores a 25 ms (referencia de 60 FPS, no criterio de error a 30 FPS).
+- No cambia el flujo de Amazon, el sonido, el muestreo del mando ni el identificador de aplicación. El suavizado experimental sigue siendo opcional.
+- Artefacto: `LunaTV-v1.2-experimental-pacing`. Esta versión aún requiere validar en hardware la fluidez, latencia, memoria del decodificador y sincronización audiovisual. El pequeño búfer puede añadir hasta varios ciclos de retraso local.
+
+Prueba: Apple TV en 1080p SDR a 59,94 Hz, perfil Fluidez 1080p60 / 10 Mb/s, máximo rendimiento Metal y suavizado desactivado. Comparar durante 30–60 segundos RX, DEC, Pantalla, reemplazos y los nuevos indicadores con 1.1 en el mismo juego. No confundir el tiempo de residencia en el búfer con la latencia total del mando.
+
 ## Rama experimental 1.1 — diagnóstico de fluidez (19 de diciembre de 2026)
 
 Esta rama conserva la versión estable 1.0 RC1 en `main`. El IPA experimental se compila en [Actions](https://github.com/jarturo169/LunaTV/actions/workflows/build-tvos.yml) y se publica como `LunaTV-v1.1-experimental-fps`. Usa el mismo identificador de aplicación; guarda el IPA estable antes de reemplazarlo.

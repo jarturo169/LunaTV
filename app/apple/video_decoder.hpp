@@ -2,11 +2,14 @@
 #pragma once
 
 #include <VideoToolbox/VideoToolbox.h>
+#include "stream/frame_presentation_queue.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <memory>
+#include <type_traits>
 #include <span>
 #include <vector>
 
@@ -22,6 +25,7 @@ class VideoDecoder
     // Apple's CPU decoder.
     enum class Acceleration { Automatic, Hardware, Software };
     enum class HardwareStatus { Unknown, Hardware, Software };
+    enum class Presentation { Latest, Buffered };
     struct Counters
     {
         std::uint64_t awaiting_keyframe;
@@ -32,7 +36,8 @@ class VideoDecoder
     };
 
     explicit VideoDecoder(std::function<void()> frame_ready = {}, Mode mode = Mode::Asynchronous,
-                          Acceleration acceleration = Acceleration::Automatic);
+                          Acceleration acceleration = Acceleration::Automatic,
+                          Presentation presentation = Presentation::Latest);
     ~VideoDecoder();
     bool Submit(std::span<const std::uint8_t> annex_b, std::uint32_t timestamp);
     void RequireKeyframe() { needs_idr_.store(true); }
@@ -40,7 +45,9 @@ class VideoDecoder
     std::uint64_t DecodedFrames() const { return decoded_.load(); }
     bool HardwareActive() const { return HardwareState() == HardwareStatus::Hardware; }
     HardwareStatus HardwareState() const { return hardware_.load(); }
-    std::uint64_t ReplacedFrames() const { return replaced_.load(); }
+    using PresentationMetrics = lunaone::stream::FramePresentationMetrics;
+    PresentationMetrics PresentationStats() const;
+    std::uint64_t ReplacedFrames() const { return PresentationStats().replaced; }
     Counters Stats() const;
 
   private:
@@ -57,8 +64,13 @@ class VideoDecoder
     CMVideoFormatDescriptionRef format_ = nullptr;
     std::vector<std::uint8_t> sps_;
     std::vector<std::uint8_t> pps_;
-    std::mutex mutex_;
-    CVImageBufferRef latest_ = nullptr;
+    struct ReleaseFrame
+    {
+        void operator()(CVImageBufferRef frame) const { if (frame) CFRelease(frame); }
+    };
+    using RetainedFrame = std::unique_ptr<std::remove_pointer_t<CVImageBufferRef>, ReleaseFrame>;
+    mutable std::mutex mutex_;
+    lunaone::stream::FramePresentationQueue<RetainedFrame> frames_;
     const std::function<void()> frame_ready_;
     const VTDecodeFrameFlags flags_;
     const Acceleration acceleration_;
@@ -71,7 +83,6 @@ class VideoDecoder
     std::atomic<std::uint64_t> restarts_ {0};
     std::atomic<OSStatus> last_error_ {noErr};
     std::atomic<HardwareStatus> hardware_ {HardwareStatus::Unknown};
-    std::atomic<std::uint64_t> replaced_ {0};
     std::atomic<bool> needs_idr_ {true};
     bool hardware_rechecked_ = false; // Accessed only by the submit thread.
     std::uint32_t first_timestamp_ = 0;

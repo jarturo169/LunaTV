@@ -10,6 +10,16 @@
 
 Native, unofficial Amazon Luna client for Apple TV. The first release candidate has successfully streamed a game on a first-generation Apple TV 4K. Other Apple TV models and long gameplay sessions are not yet validated.
 
+## Rama experimental 1.3 — búfer adaptativo (20 de diciembre de 2026)
+
+La 1.2 siguió mostrando unos 44 FPS tanto a 1080p como a 720p, con 60 recibidos/decodificados, 13–17 lecturas vacías por segundo y cerca de 15 reemplazos/s. El suavizado AUTO no produjo imágenes sintéticas. Estos datos son compatibles con ráfagas de fotogramas, pero aún no identifican la causa exacta de los reemplazos.
+
+- Cola de hasta ocho imágenes a 60 FPS, con objetivo inicial de cuatro, adaptativo hasta seis tras episodios de vaciado; espera de precarga limitada a 95 ms y antigüedad máxima de 140 ms.
+- Diagnóstico nuevo: descartes por cola llena, antigüedad y PTS; mayor ráfaga e intervalo observados entre callbacks decodificados (máximos acumulados).
+- Mantiene la política de suavizado y el camino de 30 FPS existentes. Las imágenes se presentan según el ciclo de pantalla; no se reduce la frecuencia del mando.
+- Pruebas sintéticas de llegadas en grupos de cuatro, seis y ocho. No equivalen a una validación de hardware. Un búfer mayor puede añadir latencia y memoria, y afectar la sincronización audiovisual.
+- Artefacto: `LunaTV-v1.3-adaptive-buffer`. La rama 1.2 no se modifica.
+
 ## Rama experimental 1.2 — cadencia de vídeo (20 de diciembre de 2026)
 
 La rama `experimental/v1.2` conserva la 1.1 y la estable `main` sin cambios. En hardware real, el registro de 1.1 mostró unos 60 FPS recibidos y decodificados, 38–43 presentados a 59,9 Hz y numerosos reemplazos aunque no había ciclos GPU ocupados. Con Metal a 720p persistió el problema.

@@ -17,79 +17,115 @@ int main()
     assert(latest.Stats().replaced == 1);
     assert(latest.Stats().capacity == 1);
 
-    // Low-delay startup: wait for a second picture or the short timeout.
+    // Startup, timeout, and bounded adaptation after an actual starvation.
     FramePresentationQueue<int> priming(true);
     assert(priming.Push(1, 0.0, 0.0));
     assert(priming.Pop(10.0) == 0);
     assert(priming.Stats().prime_waits == 1);
-    assert(priming.Pop(20.0) == 1);
-    assert(priming.Stats().last_wait_ms == 20.0);
-    assert(priming.Pop(35.0) == 0);
-    assert(priming.Pop(50.0) == 0);
-    priming.Push(2, 60.0, 0.016);
-    assert(priming.Pop(65.0) == 0);
-    priming.Push(3, 70.0, 0.032);
-    assert(priming.Pop(71.0) == 2);
-    assert(priming.Pop(87.0) == 3);
+    assert(priming.Pop(95.0) == 1);
+    assert(priming.Stats().last_wait_ms == 95.0);
+    assert(priming.Pop(110.0) == 0);
+    assert(priming.Pop(125.0) == 0);
+    assert(priming.Stats().target == 5);
+    assert(priming.Pop(140.0) == 0);
+    assert(priming.Stats().target == 5);
+    for (int i = 2; i <= 6; ++i)
+        priming.Push(i, 150.0 + i, i / 60.0);
+    assert(priming.Pop(160.0) == 2);
 
     // Out-of-order callbacks and duplicate/late PTS.
     FramePresentationQueue<int> ordered(true);
     ordered.Push(2, 0.0, 2.0);
     ordered.Push(1, 1.0, 1.0);
-    assert(ordered.Pop(2.0) == 1);
-    assert(!ordered.Push(9, 3.0, 1.0));
-    assert(!ordered.Push(9, 4.0, 2.0));
-    assert(ordered.Pop(5.0) == 2);
+    ordered.Push(3, 2.0, 3.0);
+    ordered.Push(4, 3.0, 4.0);
+    assert(ordered.Pop(4.0) == 1);
+    assert(!ordered.Push(9, 5.0, 1.0));
+    assert(!ordered.Push(9, 6.0, 2.0));
+    assert(ordered.Pop(7.0) == 2);
     assert(ordered.Stats().replaced == 2);
+    assert(ordered.Stats().rejected_pts == 2);
     ordered.Clear();
-    ordered.Push(3, 6.0, 0.0); // new decoder PTS epoch
-    ordered.Push(4, 7.0, 1.0);
-    assert(ordered.Pop(8.0) == 3);
+    ordered.Push(3, 8.0, 0.0); // new decoder PTS epoch
+    assert(ordered.Pop(103.0) == 3);
 
-    // Bound latency: overflow and stale frames are dropped; capacity never grows.
+    // Bound latency: overflow and stale frames are distinguished.
     FramePresentationQueue<int> bounded(true);
-    for (int i = 1; i <= 5; ++i)
+    for (int i = 1; i <= 10; ++i)
         bounded.Push(i, static_cast<double>(i), i);
-    assert(bounded.Stats().depth == 3);
-    assert(bounded.Stats().replaced == 2);
-    assert(bounded.Pop(6.0) == 3);
-    assert(bounded.Pop(80.0) == 0);
+    assert(bounded.Stats().depth == 8);
+    assert(bounded.Stats().overflow == 2);
+    assert(bounded.Pop(11.0) == 3);
+    assert(bounded.Pop(200.0) == 0);
     assert(bounded.Stats().depth == 0);
-    assert(bounded.Stats().replaced == 4);
+    assert(bounded.Stats().expired == 7);
+    assert(bounded.Stats().replaced == 9);
 
     // Move-only ownership (as used by retained CVPixelBuffers).
     FramePresentationQueue<std::unique_ptr<int>> owning(true);
     owning.Push(std::make_unique<int>(1), 0.0);
     owning.Push(std::make_unique<int>(2), 1.0);
-    auto first = owning.Pop(2.0);
+    auto first = owning.Pop(95.0);
     assert(first && *first == 1);
     owning.Clear();
-    assert(!owning.Pop(3.0));
+    assert(!owning.Pop(96.0));
 
-    // Synthetic 60 Hz producer with bursty completion: 2, 0, 1 decoded
-    // images between successive display ticks. Both get the same inputs.
-    FramePresentationQueue<int> old_queue, new_queue(true);
-    int input = 0, old_presented = 0, new_presented = 0;
+    // Replay the 4/0/0/0 burst hypothesis: a 3-slot queue can show
+    // at most 45 of 60 real pictures per second on this input.
+    for (const int burst : {4, 6, 8})
+    {
+        FramePresentationQueue<int> queue(true);
+        int input = 0, presented = 0;
+        for (int tick = 0; tick < 600; ++tick)
+        {
+            const double now = 16.6666667 * (tick + 1);
+            if (tick % burst == 0)
+                for (int j = 0; j < burst; ++j)
+                {
+                    ++input;
+                    queue.Push(input, now - (burst - j) * 0.3, input / 60.0);
+                }
+            const int frame = queue.Pop(now);
+            if (frame) assert(frame == ++presented);
+            assert(queue.Stats().depth <= 8);
+            assert(queue.Stats().last_wait_ms <= 140.0);
+        }
+        assert(presented == input && presented == 600);
+        assert(queue.Stats().replaced == 0);
+        assert(queue.Stats().peak_burst == static_cast<std::size_t>(burst));
+        std::cout << "Bursts of " << burst << ": " << presented
+                  << " pictures, no replacements\n";
+    }
+
+    // Steady producer: bounded startup delay, then a real picture on every tick.
+    FramePresentationQueue<int> steady(true);
+    int presented = 0;
     for (int tick = 0; tick < 600; ++tick)
     {
         const double now = 16.6666667 * (tick + 1);
-        const int count = tick % 3 == 0 ? 2 : tick % 3 == 1 ? 0 : 1;
-        for (int j = 0; j < count; ++j)
-        {
-            ++input;
-            const double arrival = now - (count - j);
-            old_queue.Push(input, arrival, input / 60.0);
-            new_queue.Push(input, arrival, input / 60.0);
-        }
-        if (old_queue.Pop(now)) ++old_presented;
-        if (new_queue.Pop(now)) ++new_presented;
-        assert(new_queue.Stats().depth <= 3);
-        assert(new_queue.Stats().last_wait_ms <= 65.0);
+        steady.Push(tick + 1, now - 1.0, tick / 60.0);
+        if (const int frame = steady.Pop(now)) assert(frame == ++presented);
     }
-    assert(input == 600);
-    assert(old_presented == 400 && old_queue.Stats().replaced == 200);
-    assert(new_presented == 600 && new_queue.Stats().replaced == 0);
-    std::cout << "Bursty 60 Hz simulation: " << old_presented << " -> " << new_presented
-              << " frames of " << input << "; replacements "
-              << old_queue.Stats().replaced << " -> " << new_queue.Stats().replaced << '\n';
+    assert(presented == 597);
+    assert(steady.Stats().replaced == 0 && steady.Stats().depth == 3);
+    assert(steady.Stats().last_wait_ms < 52.0);
+
+    // Sustained 30 FPS (negotiated source despite 60 FPS request): do not
+    // re-prime on alternate empty ticks after draining the startup queue.
+    FramePresentationQueue<int> half_rate(true);
+    int received = 0;
+    presented = 0;
+    for (int tick = 0; tick < 600; ++tick)
+    {
+        const double now = 16.6666667 * (tick + 1);
+        if (tick % 2 == 0)
+        {
+            ++received;
+            half_rate.Push(received, now - 1.0, received / 30.0);
+        }
+        if (const int frame = half_rate.Pop(now)) assert(frame == ++presented);
+        assert(half_rate.Stats().target == 4);
+    }
+    assert(presented >= 297 && presented <= 300);
+    assert(half_rate.Stats().replaced == 0);
 }
